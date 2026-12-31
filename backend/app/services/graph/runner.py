@@ -82,13 +82,17 @@ async def run_graph_stream(
     buffered_sources = None
     prepared_messages = []
     final_context_summary = initial_state["context_summary"]
+    graph_completed = False
 
     try:
         async for event in app_state.agent_graph.astream(
             initial_state, config, stream_mode="custom"
         ):
             if await request.is_disconnected():
-                return
+                # A mid-stream disconnect means we have no complete answer to
+                # persist; stop streaming but fall through so a completed graph
+                # can still persist its turn.
+                break
 
             event_name = event.get("event")
 
@@ -103,33 +107,47 @@ async def run_graph_stream(
                 buffered_sources = event.get("sources")
 
             elif event_name == "done":
+                graph_completed = True
                 prepared_messages = event.get("prepared_messages", [])
                 final_context_summary = event.get(
                     "context_summary", final_context_summary
                 )
 
-        if await request.is_disconnected():
-            return
+        if graph_completed:
+            # Persist the turn even if the client disconnected after the full
+            # answer streamed, so neither the question nor the reply is lost.
+            try:
+                await persist_turn(
+                    memory_service=memory_service,
+                    gemini=gemini_service,
+                    user_id=current_user.id,
+                    conversation_id=chat_request.conversation_id,
+                    user_message=chat_request.message,
+                    model_response=full_model_response,
+                    prepared_messages=prepared_messages,
+                    context_summary=final_context_summary,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to persist turn for %s", chat_request.conversation_id
+                )
 
-        final_delta = ChatStreamDelta(
-            content="", finishReason="STOP", sources=buffered_sources
-        )
-        final_response = ChatStreamResponse(success=True, data=final_delta)
-        yield f"data: {final_response.model_dump_json(by_alias=True)}\n\n"
-
-        if await request.is_disconnected():
-            return
-
-        await persist_turn(
-            memory_service=memory_service,
-            gemini=gemini_service,
-            user_id=current_user.id,
-            conversation_id=chat_request.conversation_id,
-            user_message=chat_request.message,
-            model_response=full_model_response,
-            prepared_messages=prepared_messages,
-            context_summary=final_context_summary,
-        )
+            # Only send the final SSE chunk if the client is still connected.
+            if not await request.is_disconnected():
+                final_delta = ChatStreamDelta(
+                    content="", finishReason="STOP", sources=buffered_sources
+                )
+                final_response = ChatStreamResponse(success=True, data=final_delta)
+                yield f"data: {final_response.model_dump_json(by_alias=True)}\n\n"
+        else:
+            # Disconnected before the graph finished (or graph errored): do not
+            # persist a partial answer.
+            if not await request.is_disconnected():
+                final_delta = ChatStreamDelta(
+                    content="", finishReason="STOP", sources=buffered_sources
+                )
+                final_response = ChatStreamResponse(success=True, data=final_delta)
+                yield f"data: {final_response.model_dump_json(by_alias=True)}\n\n"
 
     except Exception:
         logger.exception(f"Stream Generation Failed for {chat_request.conversation_id}")

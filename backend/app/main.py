@@ -2,12 +2,14 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from core.logging import logger
 from core.config import getSettings
+from core.database import engine, SessionLocal
 from api.routes.health import h_router
 from api.routes.conversations import conv_router
 from api.routes.streamchat import chat_router
 from api.routes.documents import documents_router
-from api.routes.admin import admin_router
+from api.routes.admin import admin_router, recover_stale_approvals
 from auth.router import auth_router
+from services.documents import recover_stuck_documents
 from core.errors import (
     UserBaseException,
     application_exception_handler,
@@ -51,14 +53,36 @@ async def lifespan(app: FastAPI):
         app.state.embedding_service = EmbeddingService()
 
         pinecone_service = PineconeVectorStoreService()
-        await pinecone_service.initialize()
-        app.state.vector_store_service = pinecone_service
+        try:
+            await pinecone_service.initialize()
+            app.state.vector_store_service = pinecone_service
+        except Exception:
+            logger.exception("Pinecone unavailable; RAG endpoints will error until configured")
+            app.state.vector_store_service = None
 
         reranker_service = RerankerService()
         app.state.reranker_service = reranker_service
 
         app.state.agent_graph = graph_builder()
         logger.info("Successfully initialized and connected to Redis instance!")
+
+        # Recover approvals abandoned mid-Jira-call by a previous crash.
+        try:
+            async with SessionLocal() as db:
+                recovered = await recover_stale_approvals(db)
+            if recovered:
+                logger.info("Recovered %s stale Jira approval tickets", recovered)
+        except Exception:
+            logger.exception("Stale Jira approval recovery skipped")
+
+        # Recover documents abandoned mid-indexing by a previous crash.
+        try:
+            async with SessionLocal() as db:
+                recovered = await recover_stuck_documents(db)
+            if recovered:
+                logger.info("Recovered %s stuck document(s)", recovered)
+        except Exception:
+            logger.exception("Stuck document recovery skipped")
     except Exception as e:
         logger.error(f"Failed to initialize services due to ::: {e}")
         raise

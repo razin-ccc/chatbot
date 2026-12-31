@@ -14,19 +14,21 @@ class Settings(BaseSettings):
         env_ignore_empty=True,
         case_sensitive=True,
     )
-    CORS_ORIGINS: list[str] = Field(default_factory=list)
-    GEMINI_API: str
-    COHERE_API_KEY: str
-    REDIS_URL: str
+    CORS_ORIGINS: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
+    GEMINI_API: str = ""
+    COHERE_API_KEY: str = ""
+    REDIS_URL: str = "redis://localhost:6379/0"
     DOMAIN: str = "localhost"
     ENVIRONMENT: Literal["local", "staging", "production"] = "local"
-    JWT_SECRET_KEY: str
-    JIRA_DOMAIN: str
-    JIRA_EMAIL: str
-    JIRA_API_TOKEN: str
-    JIRA_PROJECT_KEY: str
-    JIRA_ISSUE_TYPE: str
-    BUG_REPORT_RATE_LIMIT_SECONDS: int
+    JWT_SECRET_KEY: str = Field(min_length=32)
+    JIRA_DOMAIN: str = ""
+    JIRA_EMAIL: str = ""
+    JIRA_API_TOKEN: str = ""
+    JIRA_PROJECT_KEY: str = ""
+    JIRA_ISSUE_TYPE: str = ""
+    BUG_REPORT_RATE_LIMIT_SECONDS: int = 300
+    LOGIN_RATE_LIMIT_SECONDS: int = 60
+    CHAT_RATE_LIMIT_SECONDS: int = 60
     ALLOW_PUBLIC_REGISTRATION: bool = True
     REGISTRATION_RATE_LIMIT_SECONDS: int = 3600
     MAX_REFRESH_SESSIONS_PER_USER: int = 5
@@ -34,11 +36,13 @@ class Settings(BaseSettings):
     SMTP_PORT: int = 587
     SMTP_USERNAME: str = ""
     SMTP_PASSWORD: str = ""
-    PINECONE_API: str
+    PINECONE_API: str = ""
     PINECONE_INDEX_NAME: str = "documents"
-    VECTOR_STORE_PROVIDER: Literal["pinecone"]
-    ADMIN_PASSWORD: str
-    ADMIN_EMAIL: str
+    VECTOR_STORE_PROVIDER: Literal["pinecone"] = "pinecone"
+    PINECONE_CLOUD: str = "aws"
+    PINECONE_REGION: str = "us-east-1"
+    ADMIN_PASSWORD: str = ""
+    ADMIN_EMAIL: str = ""
 
     @computed_field
     @property

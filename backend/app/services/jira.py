@@ -3,6 +3,7 @@ from core.config import getSettings
 from core.logging import logger
 
 JIRA_SUMMARY_MAX_LENGTH = 255
+JIRA_DEDUP_KEY_PREFIX = "Chatbot-Dedup-Key:"
 
 
 def normalize_jira_domain(domain: str) -> str:
@@ -45,10 +46,17 @@ def build_issue_description(
     *,
     user_id: str | None = None,
     conversation_id: str | None = None,
+    dedup_key: str | None = None,
 ) -> str:
-    """Append reporter metadata so engineering can trace the chat session."""
+    """Append reporter metadata so engineering can trace the chat session.
+
+    `dedup_key` lets retries detect an issue that was already created but not
+    yet committed to the database, preventing duplicate Jira issues.
+    """
     sections = [description.strip()]
     metadata_lines = []
+    if dedup_key:
+        metadata_lines.append(f"{JIRA_DEDUP_KEY_PREFIX} {dedup_key}")
     if user_id:
         metadata_lines.append(f"Reporter user ID: {user_id}")
     if conversation_id:
@@ -58,16 +66,62 @@ def build_issue_description(
     return "\n\n".join(section for section in sections if section)
 
 
+async def find_jira_issue_by_dedup_key(dedup_key: str) -> str | None:
+    """
+    Search Jira for an issue already created for this dedup key.
+
+    Used to recover from a crash between Jira issue creation and the database
+    commit: if the issue exists, reuse its key instead of creating a duplicate.
+    """
+    settings = getSettings()
+    if not settings.JIRA_DOMAIN or not settings.JIRA_PROJECT_KEY:
+        return None
+
+    domain = normalize_jira_domain(settings.JIRA_DOMAIN)
+    url = f"{domain}/rest/api/3/search"
+    auth = (settings.JIRA_EMAIL, settings.JIRA_API_TOKEN)
+    jql = (
+        f'project = {settings.JIRA_PROJECT_KEY} '
+        f'AND text ~ "{JIRA_DEDUP_KEY_PREFIX} {dedup_key}" '
+        "ORDER BY created DESC"
+    )
+
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.get(
+                url,
+                params={"jql": jql, "maxResults": 1, "fields": "key"},
+                auth=auth,
+                timeout=10.0,
+            )
+            response.raise_for_status()
+            data = response.json()
+            issues = data.get("issues", [])
+            if issues:
+                return issues[0].get("key")
+            return None
+        except httpx.RequestError as e:
+            logger.error(f"Jira dedup lookup failed: {e}")
+            return None
+        except httpx.HTTPStatusError as e:
+            logger.error(f"Jira dedup lookup error status: {e.response.status_code}")
+            return None
+
+
 async def create_jira_issue(
     title: str,
     description: str,
     *,
     user_id: str | None = None,
     conversation_id: str | None = None,
+    dedup_key: str | None = None,
 ) -> str:
     """
     Creates a Jira issue in the configured project using the REST API.
     Returns the issue key (e.g. KAN-123).
+
+    `dedup_key` is embedded in the issue description so a retry can detect an
+    issue that was already created.
     """
     settings = getSettings()
 
@@ -91,7 +145,10 @@ async def create_jira_issue(
 
     auth = (settings.JIRA_EMAIL, settings.JIRA_API_TOKEN)
     full_description = build_issue_description(
-        description, user_id=user_id, conversation_id=conversation_id
+        description,
+        user_id=user_id,
+        conversation_id=conversation_id,
+        dedup_key=dedup_key,
     )
 
     payload = {

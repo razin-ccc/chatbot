@@ -1,9 +1,9 @@
 import { clearActiveConversationId } from "@/lib/auth/conversationStorage";
 import {
   clearTokens,
-  getStoredAccessToken,
-  isAccessTokenExpiringSoon,
+  notifyAuthChange,
   persistAccessToken,
+  setFrontendSessionCookie,
   subscribeAuthChanges,
 } from "@/lib/auth/tokenStorage";
 
@@ -66,7 +66,7 @@ const AUTH_FETCH_INIT: RequestInit = {
   credentials: "include",
 };
 
-let refreshPromise: Promise<string> | null = null;
+let refreshPromise: Promise<void> | null = null;
 
 async function clearServerSession(): Promise<void> {
   try {
@@ -84,7 +84,7 @@ async function endClientSession(): Promise<void> {
   clearTokens();
 }
 
-async function refreshTokens(): Promise<string> {
+async function refreshTokens(): Promise<void> {
   const response = await fetch(`${API_BASE}/auth/refresh`, {
     ...AUTH_FETCH_INIT,
     method: "POST",
@@ -99,42 +99,13 @@ async function refreshTokens(): Promise<string> {
     );
   }
 
-  const tokens = data as TokenResponse;
-  persistAccessToken(tokens.access_token);
-  return tokens.access_token;
-}
-
-export async function getValidAccessToken(): Promise<string | null> {
-  const accessToken = getStoredAccessToken();
-
-  if (accessToken && !isAccessTokenExpiringSoon()) {
-    return accessToken;
-  }
-
-  if (!refreshPromise) {
-    refreshPromise = refreshTokens().finally(() => {
-      refreshPromise = null;
-    });
-  }
-
-  try {
-    return await refreshPromise;
-  } catch {
-    return null;
-  }
+  // The backend rotates the httpOnly access/refresh cookies; nothing to store in JS.
+  persistAccessToken(data.access_token ?? "");
 }
 
 export async function fetchCurrentUser(): Promise<UserMe> {
-  const token = await getValidAccessToken();
-  if (!token) {
-    throw new Error("Not authenticated");
-  }
-
   const response = await fetch(`${API_BASE}/auth/me`, {
     ...AUTH_FETCH_INIT,
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
   });
 
   const data = await response.json().catch(() => ({}));
@@ -153,13 +124,9 @@ export async function authenticatedFetch(
   url: string,
   init: RequestInit = {}
 ): Promise<Response> {
-  let token = await getValidAccessToken();
-  if (!token) {
-    throw new Error("Not authenticated");
-  }
-
   const headers = new Headers(init.headers);
-  headers.set("Authorization", `Bearer ${token}`);
+  // The access token travels in an httpOnly cookie attached automatically by
+  // the browser via credentials: "include". Do not expose it to JavaScript.
 
   let response = await fetch(url, {
     ...AUTH_FETCH_INIT,
@@ -175,8 +142,7 @@ export async function authenticatedFetch(
     }
 
     try {
-      token = await refreshPromise;
-      headers.set("Authorization", `Bearer ${token}`);
+      await refreshPromise;
       response = await fetch(url, {
         ...AUTH_FETCH_INIT,
         ...init,
@@ -192,20 +158,11 @@ export async function authenticatedFetch(
 }
 
 export async function logout(): Promise<void> {
-  const accessToken = getStoredAccessToken();
-
   try {
-    if (accessToken) {
-      await fetch(`${API_BASE}/auth/logout`, {
-        ...AUTH_FETCH_INIT,
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-        },
-      });
-    } else {
-      await clearServerSession();
-    }
+    await fetch(`${API_BASE}/auth/logout`, {
+      ...AUTH_FETCH_INIT,
+      method: "POST",
+    });
   } catch {
     await clearServerSession();
   }
@@ -235,10 +192,9 @@ export async function login(
     throw new Error(parseApiError(data, "Login failed"));
   }
 
-  const tokens = data as TokenResponse;
   clearActiveConversationId();
-  persistAccessToken(tokens.access_token);
-  return tokens;
+  persistAccessToken(data.access_token ?? "");
+  return data as TokenResponse;
 }
 
 export async function register(

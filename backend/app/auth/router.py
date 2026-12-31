@@ -5,8 +5,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from auth import handler
 from auth.cookies import (
+    ACCESS_TOKEN_COOKIE,
     REFRESH_TOKEN_COOKIE,
+    clear_access_cookie,
     clear_auth_cookies,
+    set_access_cookie,
     set_auth_cookies,
 )
 from auth.model import Token
@@ -47,6 +50,8 @@ def _resolve_refresh_token(request: Request) -> str:
 def _token_response(access_token: str, refresh_token: str | None = None) -> JSONResponse:
     payload = Token(access_token=access_token, token_type="bearer")
     response = JSONResponse(content=payload.model_dump(exclude_none=True))
+    # Access token is httpOnly; the browser attaches it to every backend request.
+    set_access_cookie(response, access_token)
     if refresh_token:
         set_auth_cookies(response, refresh_token)
     return response
@@ -54,6 +59,7 @@ def _token_response(access_token: str, refresh_token: str | None = None) -> JSON
 
 def _clear_session_response() -> JSONResponse:
     response = JSONResponse(content={"message": "Session cleared"})
+    clear_access_cookie(response)
     clear_auth_cookies(response)
     return response
 
@@ -97,9 +103,8 @@ async def register_user(
     if not settings.ALLOW_PUBLIC_REGISTRATION:
         raise ForbiddenError("Registration is currently disabled")
 
-    if await get_user_by_email(db, user.email):
-        raise ConflictError("Email already exists")
-
+    # Rate limit before any account lookup so the endpoint cannot be used as an
+    # email-existence oracle.
     client_ip = request.client.host if request.client else "unknown"
     rate_limit_key = f"ip:{client_ip}"
     redis_service = request.app.state.redis_service
@@ -113,6 +118,10 @@ async def register_user(
             "Too many registration attempts. Please try again later."
         )
 
+    if await get_user_by_email(db, user.email):
+        await redis_service.release_rate_limit(rate_limit_key, action="register")
+        raise ConflictError("Email already exists")
+
     try:
         return await create_user_service(db, user)
     except Exception:
@@ -122,9 +131,24 @@ async def register_user(
 
 @auth_router.post("/login", status_code=status.HTTP_200_OK)
 async def login(
+    request: Request,
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: AsyncSession = Depends(get_db),
 ):
+    # Rate limit login attempts by IP without revealing whether the email exists.
+    settings = getSettings()
+    client_ip = request.client.host if request.client else "unknown"
+    redis_service = request.app.state.redis_service
+    acquired = await redis_service.try_acquire_rate_limit(
+        f"ip:{client_ip}",
+        action="login",
+        limit_seconds=settings.LOGIN_RATE_LIMIT_SECONDS,
+    )
+    if not acquired:
+        raise TooManyRequestsError(
+            "Too many login attempts. Please try again later."
+        )
+
     user = await authenticate_user(form_data.username, form_data.password, db)
     if not user:
         raise UnauthorizedError("Incorrect email or password")

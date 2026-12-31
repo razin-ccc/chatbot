@@ -45,7 +45,7 @@ Bug reports follow a human-in-the-loop workflow: the graph drafts a `pending_jir
 | **Database** | PostgreSQL — users, sessions, conversations, messages, documents, pending tickets |
 | **Documents** | PyMuPDF extraction, langchain-text-splitters, async background indexing |
 | **Auth** | PyJWT, bcrypt, OAuth2 password flow, role/permission tables |
-| **Container** | Multi-stage Docker image (`backend/dockerfile`) with uv |
+| **Container** | Multi-stage Docker image (`backend/Dockerfile`) with uv |
 
 ## System architecture
 
@@ -281,7 +281,7 @@ chatbot/
 ├── .dockerignore             # Root Docker build exclusions
 ├── backend/
 │   ├── README.md             # Backend guide
-│   ├── dockerfile            # Multi-stage Python 3.14 image
+│   ├── Dockerfile            # Multi-stage Python 3.14 image
 │   └── app/                  # Python project root (uv, main.py, .env)
 │       ├── api/routes/       # HTTP endpoints (chat, documents, admin)
 │       ├── auth/             # JWT, scopes, refresh cookies, RBAC
@@ -340,7 +340,7 @@ Open http://localhost:3000 (marketing landing). Sign in at `/login`, then use `/
 
 ```bash
 cd backend
-docker build -f dockerfile -t chatbot-api .
+docker build -f Dockerfile -t chatbot-api .
 docker run -p 8000:8000 --env-file app/.env chatbot-api
 ```
 
@@ -358,7 +358,7 @@ docker run -p 8000:8000 --env-file app/.env chatbot-api
 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
-| `GET` | `/health/` | — | Health check (Redis) |
+| `GET` | `/health/` | — | Health check (Redis, Postgres, Pinecone, Gemini) |
 | `GET` | `/auth/me` | Bearer | Current user + permissions |
 | `POST` | `/auth/register` | — | Create account |
 | `POST` | `/auth/login` | — | OAuth2 password → JWT + refresh cookie |
@@ -381,8 +381,8 @@ docker run -p 8000:8000 --env-file app/.env chatbot-api
 - **Dual memory** — Redis for fast context + compaction; Postgres for durable history and re-hydration.
 - **Conversation-scoped RAG** — Vector queries filter by user and conversation document IDs only.
 - **Namespace-isolated Vector Store** — Powered by Pinecone. RAG and document code query/delete items matching the conversation's active document IDs, isolated under the user's namespace (`user_id`) to ensure absolute tenant data segregation.
-- **Hybrid auth** — Short-lived access token in `localStorage`; refresh token in httpOnly cookie (`credentials: include`).
-- **Disconnect safety** — SSE generators skip `persist_turn` when the client disconnects mid-stream.
+- **Hybrid auth** — Short-lived access token and refresh token both in httpOnly cookies (`credentials: include`); access token is never exposed to JavaScript.
+- **Disconnect safety** — When a stream completes, the turn is persisted even if the client disconnects mid-stream; partial (incomplete) streams are not persisted.
 - **Source citations** — Returned on the final SSE chunk for RAG responses; not yet persisted on `messages` rows (citations disappear on page reload).
 
 ## Further reading

@@ -24,6 +24,7 @@ export function ChatShell() {
     isReady,
     selectConversation,
     startNewChat,
+    deleteConversation,
     conversationKey,
   } = useConversation();
   const {
@@ -83,6 +84,12 @@ export function ChatShell() {
     setSidebarOpen(false);
   };
 
+  const handleDeleteConversation = async (id: string) => {
+    if (!window.confirm("Delete this conversation and its messages?")) return;
+    await deleteConversation(id);
+    setSidebarOpen(false);
+  };
+
   const displayError = conversationError ?? docsError ?? error;
   const showEmptyState = isReady && !isLoadingHistory && messages.length === 0;
   const isSwitching = isLoadingHistory;
@@ -132,6 +139,7 @@ export function ChatShell() {
           activeId={conversationId}
           onSelect={handleSelectConversation}
           onNewChat={handleNewChat}
+          onDelete={handleDeleteConversation}
           isLoading={isConversationLoading}
           isSwitching={isSwitching || isStartingNew}
         />

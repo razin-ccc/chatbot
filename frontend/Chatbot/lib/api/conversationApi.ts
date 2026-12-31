@@ -71,3 +71,16 @@ export async function createConversation(
     createInFlight = null;
   }
 }
+
+export async function deleteConversation(
+  conversationId: string
+): Promise<void> {
+  const response = await authenticatedFetch(
+    `${API_BASE}/conversations/${conversationId}`,
+    { method: "DELETE" }
+  );
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(parseApiError(data, "Failed to delete conversation"));
+  }
+}

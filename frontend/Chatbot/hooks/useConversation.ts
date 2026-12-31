@@ -8,6 +8,7 @@ import {
 } from "@/lib/auth/conversationStorage";
 import {
   createConversation,
+  deleteConversation as deleteConversationApi,
   getConversation,
   listConversations,
 } from "@/lib/api/conversationApi";
@@ -66,6 +67,30 @@ export function useConversation() {
       return null;
     }
   }, [applyConversation]);
+
+  const deleteConversation = useCallback(
+    async (id: string) => {
+      setError(null);
+      try {
+        await deleteConversationApi(id);
+        setConversations((prev) => prev.filter((item) => item.id !== id));
+        if (conversation?.id === id) {
+          const remaining = conversations.filter((item) => item.id !== id);
+          if (remaining.length > 0) {
+            applyConversation(remaining[0]);
+          } else {
+            setConversation(null);
+            clearActiveConversationId();
+          }
+        }
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : "Failed to delete conversation";
+        setError(message);
+      }
+    },
+    [applyConversation, conversation?.id, conversations]
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -140,6 +165,7 @@ export function useConversation() {
     isReady: !isLoading && conversation !== null,
     selectConversation,
     startNewChat,
+    deleteConversation,
     conversationKey: conversation?.id ?? "none",
   };
 }

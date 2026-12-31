@@ -2,7 +2,7 @@
 #
 # Production split:
 #   Frontend → Vercel (frontend/Chatbot)
-#   Backend  → Render or Railway (backend/Dockerfile) — see render.yaml
+#   Backend  → Render or Railway (backend/Dockerfile) — deploy per provider; there is no render.yaml in this tree
 #   Postgres → Neon or Supabase (free tier)
 #   Redis    → Upstash (free tier)
 #

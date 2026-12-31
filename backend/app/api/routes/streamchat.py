@@ -5,6 +5,8 @@ from core.logging import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 from auth.service import get_current_active_user
 from core.database import get_db
+from core.errors import TooManyRequestsError
+from core.config import getSettings
 from schemas.models import User
 from services.conversation import get_user_conversation
 from services.graph.runner import run_graph_stream
@@ -56,7 +58,26 @@ async def chat_stream_endpoint(
     current_user: User = Security(get_current_active_user, scopes=["ai:chat"]),
 ):
     """Stream a chat response via the LangGraph Intelligent Router."""
-    logger.info(f"POST /chat endpoint was hit with {chat_request} request")
+    logger.info(
+        "POST /chat endpoint was hit",
+        extra={
+            "conversation_id": str(chat_request.conversation_id),
+            "message_length": len(chat_request.message or ""),
+        },
+    )
+
+    # Per-user rate limit so one user cannot burn Gemini/Cohere/Pinecone quota.
+    settings = getSettings()
+    redis_service = request.app.state.redis_service
+    acquired = await redis_service.try_acquire_rate_limit(
+        str(current_user.id),
+        action="chat",
+        limit_seconds=settings.CHAT_RATE_LIMIT_SECONDS,
+    )
+    if not acquired:
+        raise TooManyRequestsError(
+            "Too many chat messages. Please slow down and try again later."
+        )
 
     # Ensure conversation belongs to user before starting graph
     await get_user_conversation(db, chat_request.conversation_id, current_user.id)

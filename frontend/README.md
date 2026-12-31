@@ -56,15 +56,15 @@ Open [http://localhost:3000](http://localhost:3000) for the public marketing lan
 
 Two layers guard authenticated routes:
 
-1. **`proxy.ts`** — Edge middleware checks the `has_session` cookie and redirects unauthenticated visitors from `/chat` and `/admin` to `/login?redirect=…`.
-2. **`useAuth` hook** — Client-side session verification via `GET /auth/me`, proactive token refresh, and optional `requiredPermission` checks (used on `/admin` for `ticket:manage`).
+1. **`proxy.ts`** — Edge middleware checks the `has_session` cookie and redirects unauthenticated visitors from `/chat` and `/admin` to `/login?redirect=…`. This is a best-effort UX redirect (the cookie is set from the browser after login); real enforcement is in layer 2 and on the API.
+2. **`useAuth` hook** — Client-side session verification via `GET /auth/me` (the access token travels in an httpOnly cookie), and optional `requiredPermission` checks (used on `/admin` for `ticket:manage`).
 
 Protected chat routes redirect unauthenticated users to `/login`. The admin page additionally redirects users without `ticket:manage` to `/chat`.
 
 ## Features
 
 - **Authentication** — Register, login, logout, and automatic access-token refresh with single-flight deduplication and httpOnly refresh cookies.
-- **Hybrid session storage** — Access token in `localStorage`; refresh token in httpOnly cookie; `has_session` flag cookie for middleware.
+- **Hybrid session storage** — Access token in an httpOnly cookie set by the backend; refresh token in httpOnly cookie; `has_session` flag cookie for middleware.
 - **Conversation management** — List, create, select, and resume past conversations; active conversation ID persisted in `localStorage`.
 - **Unified streaming chat** — Every message uses `POST /chat`; backend LangGraph routes to chat, RAG, weather, or bug report automatically.
 - **Conversation-scoped documents** — Upload PDF/TXT to the current conversation; each thread has its own document list.

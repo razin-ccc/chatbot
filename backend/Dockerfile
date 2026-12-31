@@ -20,16 +20,6 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # Layer 2: project — rebuilds on code changes; deps stay cached above.
 COPY app/ ./
 
-# Overwrite Git LFS pointers with the actual model binary from Hugging Face Hub
-RUN python -c " \
-import os, urllib.request; \
-d = 'models/onnx/baai-bge-small'; \
-os.makedirs(d, exist_ok=True); \
-print('Downloading model.onnx...'); \
-urllib.request.urlretrieve('https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/main/onnx/model.onnx', os.path.join(d, 'model.onnx')); \
-print('Downloading tokenizer.json...'); \
-urllib.request.urlretrieve('https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/main/tokenizer.json', os.path.join(d, 'tokenizer.json'))"
-
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev
 
@@ -39,7 +29,10 @@ WORKDIR /app
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libgomp1 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    # Run as a non-root user for least privilege.
+    && groupadd -r appuser && useradd -r -g appuser appuser \
+    && mkdir -p /app/logs && chown -R appuser:appuser /app
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
@@ -47,6 +40,12 @@ ENV PATH="/app/.venv/bin:$PATH" \
 
 COPY --from=builder /app /app
 
+# The ONNX embedding model is expected at runtime (mounted or self-healed by
+# EmbeddingService). It is deliberately NOT downloaded here: that build-time
+# download had no checksum and is an unauthenticated supply-chain path.
+
 EXPOSE 8000
+
+USER appuser
 
 CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"]

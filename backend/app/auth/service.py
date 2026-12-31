@@ -1,12 +1,12 @@
 from datetime import datetime, timezone
 from uuid import UUID
 
-from fastapi import Depends
-from fastapi.security import OAuth2PasswordBearer
+from fastapi import Depends, Request
 from jwt.exceptions import InvalidTokenError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from auth import handler
+from auth.cookies import ACCESS_TOKEN_COOKIE
 from auth.model import TokenData
 from auth.security import hash_token, verify_hash
 from core.database import get_db
@@ -16,7 +16,12 @@ from services.user import get_user_by_email
 from fastapi.security import SecurityScopes
 from fastapi import Security
 
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
+def _extract_token(request: Request) -> str | None:
+    """Read the access token from the Authorization header or the httpOnly cookie."""
+    authorization = request.headers.get("authorization")
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization.split(" ", 1)[1].strip()
+    return request.cookies.get(ACCESS_TOKEN_COOKIE)
 
 
 def _assert_active_user(user: User) -> None:
@@ -25,7 +30,8 @@ def _assert_active_user(user: User) -> None:
 
 
 async def authenticate_user(email: str, password: str, db: AsyncSession) -> User | None:
-    user = await get_user_by_email(db, email)
+    # Lookups are case-insensitive; normalize the login identifier too.
+    user = await get_user_by_email(db, (email or "").strip().lower())
     if not user:
         return None
     if not verify_hash(password, user.password):
@@ -130,10 +136,14 @@ async def verify_refresh_token(token: str, db: AsyncSession):
 
 async def get_current_user(
     security_scopes: SecurityScopes,
-    token: str = Depends(oauth2_scheme),
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     credential_exceptions = UnauthorizedError("Could not validate credentials")
+
+    token = _extract_token(request)
+    if token is None:
+        raise credential_exceptions
 
     token_data = None
     try:

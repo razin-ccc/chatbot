@@ -88,6 +88,10 @@ SMTP_PORT=587
 SMTP_USERNAME=
 SMTP_PASSWORD=
 
+# Admin seed (required to create the default admin user)
+ADMIN_EMAIL=admin@example.com
+ADMIN_PASSWORD=change-me-to-a-strong-password
+
 # RAG / Pinecone
 VECTOR_STORE_PROVIDER=pinecone
 PINECONE_API=your-pinecone-api-key
@@ -146,7 +150,7 @@ The app fails fast on startup if Redis is unreachable. Gemini, Postgres, Cohere,
 
 ```bash
 cd backend
-docker build -f dockerfile -t chatbot-api .
+docker build -f Dockerfile -t chatbot-api .
 docker run -p 8000:8000 --env-file app/.env chatbot-api
 ```
 
@@ -156,7 +160,7 @@ The multi-stage image uses Python 3.14-slim, installs dependencies with uv, and 
 
 - **LangGraph orchestrator** — Single `POST /chat` entry point; classifier routes to chat, RAG, weather, or bug_report nodes.
 - **JWT auth** — Short-lived access tokens (15 min) and refresh tokens (7 days) with rotation on `/auth/refresh`.
-- **httpOnly refresh cookies** — Refresh token stored in secure cookie; access token returned in JSON for client `localStorage`.
+- **httpOnly cookies** — Access and refresh tokens are both stored in httpOnly cookies; the access token is never exposed to JavaScript.
 - **RBAC** — Roles and permissions tables; OAuth2 scopes enforced per endpoint (`ai:chat`, `ticket:manage`, etc.).
 - **Refresh session store** — Refresh tokens hashed (SHA-256) in Postgres; old session deleted on rotation.
 - **Conversation CRUD** — Per-user conversation rows with ownership checks on every access.
@@ -170,7 +174,7 @@ The multi-stage image uses Python 3.14-slim, installs dependencies with uv, and 
 - **Weather tool** — Open-Meteo geocoding + forecast, city extraction from user message.
 - **Bug report pipeline** — Gemini extracts ticket fields; pending row in Postgres; admin approve/reject with Jira + email.
 - **Rate limiting** — Redis-backed per-user limits for bug reports (`BUG_REPORT_RATE_LIMIT_SECONDS`).
-- **Client disconnect handling** — Skips `persist_turn` when the SSE client disconnects mid-stream.
+- **Client disconnect handling** — When a stream completes, `persist_turn` runs even if the client disconnected; partial (incomplete) streams are not persisted.
 - **Structured errors** — Application exceptions return `{ success: false, error: { code, message } }`.
 
 ## Architecture
@@ -331,7 +335,7 @@ Nodes use `get_stream_writer()` to emit custom events consumed by `runner.py`.
    - `sources` → buffer for final chunk
    - `done` → capture `prepared_messages` and `context_summary` for persistence
 4. **Final chunk** — `{ finishReason: "STOP", sources? }`
-5. **`persist_turn()`** — Write compacted Redis state + Postgres messages (skipped on disconnect)
+5. **`persist_turn()`** — Write compacted Redis state + Postgres messages. Runs even after the client disconnects once the graph has completed (partial streams are not persisted).
 
 ## API flows
 
@@ -712,7 +716,7 @@ TTL: 86400 seconds (24 hours) on conversation keys; summary TTL refreshed on `se
 
 ```
 backend/
-├── dockerfile                # Multi-stage Python 3.14 image
+├── Dockerfile                # Multi-stage Python 3.14 image
 └── app/
     ├── main.py                 # FastAPI app, lifespan, CORS, agent_graph init
     ├── alembic.ini
@@ -862,7 +866,7 @@ Permissions are embedded in JWT scopes at login and enforced via `Security(get_c
 | `JIRA_PROJECT_KEY` | Yes | — | Target project key |
 | `JIRA_ISSUE_TYPE` | Yes | — | Issue type name (e.g. `Bug`) |
 | `BUG_REPORT_RATE_LIMIT_SECONDS` | Yes | — | Cooldown between bug reports per user |
-| `CORS_ORIGINS` | No | `[]` | Allowed browser origins (JSON list) |
+| `CORS_ORIGINS` | No | `["http://localhost:3000"]` | Allowed browser origins (JSON list). Set real origins in production. |
 | `SMTP_SERVER` | No | `smtp.gmail.com` | SMTP host |
 | `SMTP_PORT` | No | `587` | SMTP port |
 | `SMTP_USERNAME` | No | `""` | SMTP auth user (empty = skip email) |
@@ -910,9 +914,9 @@ Permissions are embedded in JWT scopes at login and enforced via `Security(get_c
 - **Conversation ownership** — Every conversation, message, and document endpoint validates `user_id`.
 - **Scoped RAG** — Vector queries use conversation `document_ids` from `prepare_context()`, not client-supplied IDs on `/chat`.
 - **Pinecone namespaces** — One namespace per `user_id`; document scoping uses metadata `document_id` filters.
-- **Disconnect safety** — `run_graph_stream` checks `request.is_disconnected()` before persisting.
+- **Disconnect safety** — When a stream completes, `run_graph_stream` persists the turn even if the client has disconnected; partial (incomplete) streams are not persisted.
 - **RAG sources** — Returned on the final SSE chunk only; not stored on `messages` rows.
-- **Jira idempotency** — `approve_ticket` uses row locks and checks `jira_key` before creating duplicate issues.
+- **Jira idempotency** — `approve_ticket` releases the row lock before calling Jira, embeds a dedup key in the issue description, and checks `jira_key` before creating duplicate issues. Abandoned `processing` tickets are recovered on startup.
 - **Email graceful degradation** — Approval/rejection succeeds even when SMTP is unconfigured; response message notes email failure.
 
 ## Related documentation

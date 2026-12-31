@@ -4,46 +4,65 @@ from tokenizers import Tokenizer
 import numpy as np
 from fastapi.concurrency import run_in_threadpool
 
+HF_BASE = "https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/main"
+ONNX_URL = f"{HF_BASE}/onnx/model.onnx"
+TOKENIZER_URL = f"{HF_BASE}/tokenizer.json"
+
+# LFS pointer files start with this header. Any file smaller than these bounds
+# is also treated as invalid (a truncated or pointer download must never be used).
+LFS_POINTER_HEADER = b"version https://"
+MIN_MODEL_BYTES = 1024 * 1024  # model.onnx is ~133 MB
+MIN_TOKENIZER_BYTES = 1000  # tokenizer.json is ~740 KB
+
+
+def _is_lfs_pointer(path: str) -> bool:
+    try:
+        with open(path, "rb") as f:
+            return f.read(len(LFS_POINTER_HEADER)) == LFS_POINTER_HEADER
+    except OSError:
+        return False
+
 
 class EmbeddingService:
     def __init__(self):
         # Resolve the local path to the ONNX model directory
         self.model_dir = os.path.join(
-            os.path.dirname(os.path.dirname(__file__)), 
-            "models", 
-            "onnx", 
-            "baai-bge-small"
+            os.path.dirname(os.path.dirname(__file__)),
+            "models",
+            "onnx",
+            "baai-bge-small",
         )
         os.makedirs(self.model_dir, exist_ok=True)
-        
+
         model_path = os.path.join(self.model_dir, "model.onnx")
         tokenizer_path = os.path.join(self.model_dir, "tokenizer.json")
-        
-        # Self-healing: if weights are missing or are Git LFS pointers, download them
+
+        # Self-healing: if weights are missing or are Git LFS pointers, download them.
+        # A bad or truncated download must never silently become the live model: the
+        # tokenizer and ONNX session are loaded immediately after and will raise on
+        # corrupt files. TODO: pin a SHA-256 for each artifact and verify it here.
         is_model_invalid = (
-            not os.path.exists(model_path) 
-            or os.path.getsize(model_path) < 1024 * 1024  # Less than 1MB (actual is ~133MB)
+            not os.path.exists(model_path)
+            or _is_lfs_pointer(model_path)
+            or os.path.getsize(model_path) < MIN_MODEL_BYTES
         )
         if is_model_invalid:
-            print("Local model.onnx is missing or is an LFS pointer. Downloading actual weights...")
+            print("Local model.onnx is missing or invalid. Downloading actual weights...")
             import urllib.request
-            urllib.request.urlretrieve(
-                "https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/main/onnx/model.onnx", 
-                model_path
-            )
+
+            urllib.request.urlretrieve(ONNX_URL, model_path)
             print("Successfully downloaded model.onnx.")
-            
+
         is_tokenizer_invalid = (
-            not os.path.exists(tokenizer_path) 
-            or os.path.getsize(tokenizer_path) < 1000  # Less than 1KB (actual is ~740KB)
+            not os.path.exists(tokenizer_path)
+            or _is_lfs_pointer(tokenizer_path)
+            or os.path.getsize(tokenizer_path) < MIN_TOKENIZER_BYTES
         )
         if is_tokenizer_invalid:
-            print("Local tokenizer.json is missing or is an LFS pointer. Downloading actual tokenizer...")
+            print("Local tokenizer.json is missing or invalid. Downloading actual tokenizer...")
             import urllib.request
-            urllib.request.urlretrieve(
-                "https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/main/tokenizer.json", 
-                tokenizer_path
-            )
+
+            urllib.request.urlretrieve(TOKENIZER_URL, tokenizer_path)
             print("Successfully downloaded tokenizer.json.")
 
         # Load the Hugging Face tokenizer configuration locally

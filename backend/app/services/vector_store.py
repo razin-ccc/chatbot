@@ -9,6 +9,19 @@ from core.config import getSettings
 from pinecone import AsyncPinecone, ServerlessSpec
 
 
+# Pinecone metadata is capped (~40 KB per vector). Parent chunks can be large,
+# so truncate the stored text fields to stay well under the limit.
+MAX_METADATA_FIELD_CHARS = 4000
+
+
+def _truncate(value: str | None, max_chars: int = MAX_METADATA_FIELD_CHARS) -> str | None:
+    if value is None:
+        return None
+    if len(value) <= max_chars:
+        return value
+    return value[: max_chars - 1].rstrip() + "…"
+
+
 @dataclass
 class VectorChunk:
     id: str
@@ -88,11 +101,15 @@ class PineconeVectorStoreService(VectorStoreService):
         handle, so we always need a separate self._client.index() call.
         """
         if not await self._client.has_index(self._index_name):
+            settings = getSettings()
             await self._client.create_index(
                 name=self._index_name,
                 dimension=384,
                 metric="cosine",
-                spec=ServerlessSpec(cloud="aws", region="us-east-1"),
+                spec=ServerlessSpec(
+                    cloud=settings.PINECONE_CLOUD,
+                    region=settings.PINECONE_REGION,
+                ),
             )
         self._index = await self._client.index(name=self._index_name)
 
@@ -114,12 +131,12 @@ class PineconeVectorStoreService(VectorStoreService):
                     "metadata": {
                         "user_id": str(chunk.user_id),
                         "document_id": str(chunk.document_id),
-                        "source": chunk.filename,
+                        "source": _truncate(chunk.filename),
                         "page": chunk.page or 0,
                         "chunk_index": chunk.chunk_index,
-                        "content": chunk.content,
+                        "content": _truncate(chunk.content),
                         "parent_id": chunk.parent_id,
-                        "parent_content": chunk.parent_content,
+                        "parent_content": _truncate(chunk.parent_content),
                     },
                 }
                 for chunk in batch

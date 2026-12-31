@@ -1,7 +1,7 @@
 from typing import Type, TypeVar
 from uuid import UUID
 
-from sqlalchemy import insert, select
+from sqlalchemy import func, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -20,10 +20,11 @@ async def get_by_id(
 
 
 async def get_user_by_email(db: AsyncSession, email: str) -> User | None:
+    """Case-insensitive lookup so Admin@Example.com and admin@example.com match."""
     result = await db.execute(
         select(User)
         .options(selectinload(User.roles).selectinload(Roles.permissions))
-        .where(User.email == email)
+        .where(func.lower(User.email) == func.lower(email))
     )
     return result.scalar_one_or_none()
 
@@ -34,11 +35,14 @@ async def get_role(db: AsyncSession, model: Type[ModelType], name) -> ModelType 
 
 
 async def create_user_service(db: AsyncSession, user: UserCreate) -> UserResponse:
-    if await get_user_by_email(db, user.email):
+    # Store emails lowercase so lookups are case-insensitive and duplicates
+    # like Admin@Example.com vs admin@example.com cannot be created.
+    email = str(user.email).strip().lower()
+    if await get_user_by_email(db, email):
         raise ConflictError("Email already exists")
 
     try:
-        db_user = User(email=str(user.email), password=get_hash(user.password))
+        db_user = User(email=email, password=get_hash(user.password))
         # Add to database
         db.add(db_user)
         await db.flush()

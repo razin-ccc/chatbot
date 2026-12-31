@@ -1,6 +1,6 @@
 "use client";
 
-import { MessageSquarePlus } from "lucide-react";
+import { MessageSquarePlus, Trash2 } from "lucide-react";
 import { formatConversationDate } from "@/lib/formatDate";
 import { cn } from "@/lib/utils";
 import type { Conversation } from "@/types/conversation";
@@ -10,6 +10,7 @@ type ConversationListProps = {
   activeId: string | null;
   onSelect: (id: string) => void;
   onNewChat: () => void;
+  onDelete: (id: string) => void;
   isLoading?: boolean;
   isSwitching?: boolean;
 };
@@ -19,6 +20,7 @@ export function ConversationList({
   activeId,
   onSelect,
   onNewChat,
+  onDelete,
   isLoading = false,
   isSwitching = false,
 }: ConversationListProps) {
@@ -75,7 +77,7 @@ export function ConversationList({
             {conversations.map((item) => {
               const isActive = item.id === activeId;
               return (
-                <li key={item.id}>
+                <li key={item.id} className="relative">
                   <button
                     type="button"
                     onClick={() => onSelect(item.id)}
@@ -101,6 +103,26 @@ export function ConversationList({
                       title={item.id}
                     >
                       {item.id.slice(0, 8)}…
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Delete ${item.title ?? "conversation"}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDelete(item.id);
+                    }}
+                    disabled={isSwitching}
+                    className={cn(
+                      "absolute right-2 top-2 h-8 w-8 rounded-md p-0 opacity-0 group-hover:opacity-100 transition-opacity",
+                      "flex items-center justify-center text-muted-foreground hover:text-destructive",
+                      "disabled:cursor-not-allowed disabled:opacity-50",
+                      isSwitching && "pointer-events-none"
+                    )}
+                  >
+                    <Trash2 className="h-4 w-4" aria-hidden />
+                    <span className="sr-only">
+                      Delete {item.title ?? "conversation"}
                     </span>
                   </button>
                 </li>

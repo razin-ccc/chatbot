@@ -11,7 +11,10 @@ class ChatRequest(BaseModel):
     """Payload received from the client."""
 
     message: str = Field(
-        ..., description="The raw input message from the user.", min_length=1
+        ...,
+        description="The raw input message from the user.",
+        min_length=1,
+        max_length=4000,
     )
     role: str = "user"
     conversation_id: UUID = Field(

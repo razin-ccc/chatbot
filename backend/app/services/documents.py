@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Optional
 from uuid import UUID
 
@@ -57,11 +58,35 @@ def validate_upload(file: UploadFile, size_bytes: int) -> None:
         raise ValidationError("Uploaded file is empty")
     if size_bytes > settings.MAX_UPLOAD_BYTES:
         raise ValidationError("Uploaded file is too large")
-    if (
-        content_type not in ALLOWED_CONTENT_TYPES
-        and extension not in ALLOWED_EXTENSIONS
-    ):
+    # Require BOTH the content type and the extension to match an allowed type.
+    # A spoofed content type or a spoofed extension is rejected on its own.
+    if content_type not in ALLOWED_CONTENT_TYPES or extension not in ALLOWED_EXTENSIONS:
         raise ValidationError("Only PDF and TXT files are supported")
+
+
+def _assert_upload_content_matches_type(
+    filename: str, content_type: str, content: bytes
+) -> None:
+    """Reject files whose actual bytes do not match their claimed type.
+
+    Prevents spoofed uploads such as a `.exe` labeled `application/pdf` or a
+    binary file labeled `text/plain`.
+    """
+    extension = _file_extension(filename)
+    is_pdf = content_type == "application/pdf" or extension == ".pdf"
+    is_text = content_type == "text/plain" or extension == ".txt"
+
+    if is_pdf:
+        if not content.startswith(b"%PDF"):
+            raise ValidationError("File does not appear to be a PDF")
+        return
+    if is_text:
+        try:
+            content.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValidationError("File does not appear to be a UTF-8 text file")
+        return
+    raise ValidationError("Only PDF and TXT files are supported")
 
 
 async def save_uploaded_file_to_temp(file: UploadFile) -> tuple[str, int]:
@@ -98,6 +123,10 @@ async def save_uploaded_file_to_temp(file: UploadFile) -> tuple[str, int]:
         if os.path.exists(temp_path):
             os.remove(temp_path)
         raise
+
+    _assert_upload_content_matches_type(
+        file.filename or "", file.content_type or "", content
+    )
 
     return temp_path, size
 
@@ -267,6 +296,37 @@ async def delete_conversation_document(
     await db.commit()
 
 
+# Documents stuck in ``processing`` longer than this cannot be resumed (the
+# temp upload file is gone on restart), so they are marked failed so the user
+# can re-upload.
+DOCUMENT_INDEXING_STALE_MINUTES = 10
+
+
+async def recover_stuck_documents(db: AsyncSession) -> int:
+    """Mark documents abandoned in ``processing`` (e.g. after a crash) as failed.
+
+    Safe to run on startup: only documents older than the stale threshold are
+    touched, so an in-progress indexing job on another replica is left alone.
+    Returns the number of documents recovered.
+    """
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=DOCUMENT_INDEXING_STALE_MINUTES)
+    result = await db.execute(
+        select(Document).where(
+            Document.status == "processing",
+            Document.created_at < cutoff,
+        )
+    )
+    docs = result.scalars().all()
+    for doc in docs:
+        doc.status = "failed"
+        # Never surface internal exception text to the client.
+        doc.error_message = "Indexing was interrupted; please re-upload the document."
+    if docs:
+        await db.commit()
+        logger.info("Recovered %s stuck document(s) to failed", len(docs))
+    return len(docs)
+
+
 async def process_document_upload(
     *,
     document_id: UUID,
@@ -336,7 +396,8 @@ async def process_document_upload(
                 db, document_id, conversation_id, user_id
             )
             document.status = "failed"
-            document.error_message = str(exc)[:1000]
+            # Never surface internal exception text to the client.
+            document.error_message = "Indexing failed. Please re-upload the document."
             document.chunk_count = 0
             await db.commit()
         finally:

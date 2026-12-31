@@ -1,35 +1,7 @@
-const ACCESS_TOKEN_KEY = "access_token";
-const ACCESS_EXPIRY_KEY = "access_token_expiry";
 const AUTH_CHANNEL_NAME = "auth";
 export const SESSION_COOKIE = "has_session";
 
-const REFRESH_BUFFER_MS = 60_000;
 const SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
-
-function parseJwtExpiry(token: string): number | null {
-  try {
-    const payload = JSON.parse(atob(token.split(".")[1]));
-    return typeof payload.exp === "number" ? payload.exp * 1000 : null;
-  } catch {
-    return null;
-  }
-}
-
-export function getStoredAccessToken(): string | null {
-  if (typeof window === "undefined") return null;
-  return localStorage.getItem(ACCESS_TOKEN_KEY);
-}
-
-export function getAccessTokenExpiry(): number {
-  if (typeof window === "undefined") return 0;
-  return Number(localStorage.getItem(ACCESS_EXPIRY_KEY) ?? 0);
-}
-
-export function isAccessTokenExpiringSoon(): boolean {
-  const expiry = getAccessTokenExpiry();
-  if (!expiry) return true;
-  return Date.now() >= expiry - REFRESH_BUFFER_MS;
-}
 
 export function notifyAuthChange(): void {
   if (typeof window === "undefined") return;
@@ -59,27 +31,37 @@ export function clearFrontendSessionCookie(): void {
   document.cookie = `${SESSION_COOKIE}=; path=/; max-age=0; samesite=lax${secure}`;
 }
 
-export function persistAccessToken(accessToken: string): void {
-  localStorage.setItem(ACCESS_TOKEN_KEY, accessToken);
-
-  const expiry = parseJwtExpiry(accessToken);
-  if (expiry) {
-    localStorage.setItem(ACCESS_EXPIRY_KEY, String(expiry));
-  }
-
+/**
+ * The access token is now an httpOnly cookie set by the backend, so client code
+ * never reads or writes it. This only records the session flag and notifies
+ * tabs that auth state changed.
+ */
+export function persistAccessToken(_accessToken: string): void {
   setFrontendSessionCookie();
   notifyAuthChange();
 }
 
 export function clearTokens(): void {
-  localStorage.removeItem(ACCESS_TOKEN_KEY);
-  localStorage.removeItem(ACCESS_EXPIRY_KEY);
   clearFrontendSessionCookie();
   notifyAuthChange();
 }
 
+export function getStoredAccessToken(): string | null {
+  // httpOnly cookie: not readable from JavaScript.
+  return null;
+}
+
+export function getAccessTokenExpiry(): number {
+  return 0;
+}
+
+export function isAccessTokenExpiringSoon(): boolean {
+  // Expiry is tracked by the httpOnly cookie; rely on 401-driven refresh instead.
+  return false;
+}
+
 export function hasStoredSession(): boolean {
-  return Boolean(getStoredAccessToken());
+  return false;
 }
 
 export function subscribeAuthChanges(listener: () => void): () => void {

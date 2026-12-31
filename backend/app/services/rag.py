@@ -4,6 +4,7 @@ from typing import Optional
 from uuid import UUID
 
 from core.config import getSettings
+from core.errors import ServiceUnavailableError
 from schemas.rag import SourceReference
 from services.embeddings import EmbeddingService
 from services.reranker import RerankerService
@@ -16,13 +17,15 @@ def build_grounded_prompt(message: str, results: list[VectorSearchResult]) -> st
 
     context = "\n\n---\n\n".join([doc.parent_content for doc in results])
     return f"""
-Answer the question based only on the following context:
+Answer the question based only on the following context. Do not use any outside knowledge.
 
 {context}
 
 ---
 
-Answer the question based on the above context: {message}
+Question: {message}
+
+Answer the question using only the context above.
 """
 
 
@@ -60,6 +63,11 @@ async def retrieve_context(
     if document_ids is not None and len(document_ids) == 0:
         return []
 
+    if vector_store is None:
+        raise ServiceUnavailableError(
+            "Vector store is not configured. Set PINECONE_API and related env vars."
+        )
+
     settings = getSettings()
     
     # 1. Initial Vector Retrieval
@@ -84,8 +92,12 @@ async def retrieve_context(
         
     initial_results.sort(key=lambda x: x.score, reverse=True)
 
-    # Filter out extremely low confidence reranker scores if needed
-    # initial_results = [res for res in initial_results if res.score >= settings.RAG_RELEVANCE_THRESHOLD]
+    # Filter out extremely low confidence reranker scores.
+    initial_results = [
+        res for res in initial_results if res.score >= settings.RAG_RELEVANCE_THRESHOLD
+    ]
+    if not initial_results:
+        return []
 
     # 3. Deduplicate Parent Chunks
     final_results = []

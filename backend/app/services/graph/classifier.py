@@ -8,7 +8,6 @@ WEATHER_PATTERNS = [
     r"\bweather\b",
     r"\bforecast\b",
     r"\btemperature\b",
-    r"\brain\b",
     r"\bhumidity\b",
     r"\bwind\b",
     r"\bwill it rain\b",
@@ -30,17 +29,19 @@ WEATHER_PATTERNS = [
     r"\bweather in\b",
     r"\bforecast for\b",
     r"\btemperature in\b",
-    r"\brain in\b",
+    r"\brain in\b",  # keep as a distinct weather phrase ("rain in ...")
 ]
 
 BUG_PATTERNS = [
     r"\bbug\b",
     r"\bbroken\b",
-    r"\berror\b",
     r"\bnot working\b",
-    r"\bissue\b",
     r"\bcrashes\b",
-    r"\bfailing\b"
+    r"\bfailing\b",
+    # Intentionally NOT included: "error", "issue", "search", "degrees".
+    # Those words appear in normal document/chat questions (for example
+    # "search the document for the error" or "what is the issue in chapter 2?")
+    # and must not steal the RAG or chat routes.
 ]
 
 RAG_PATTERNS = [
@@ -70,10 +71,12 @@ def rule_based_route(message: str, has_documents: bool) -> Route | None:
 
     if any(re.search(p, message_lower) for p in WEATHER_PATTERNS):
         return "weather"
-    if any(re.search(p, message_lower) for p in BUG_PATTERNS):
-        return "bug_report"
+    # Document questions win over generic bug keywords when documents exist,
+    # so "search the document for the error" routes to RAG, not bug_report.
     if has_documents and any(re.search(p, message_lower) for p in RAG_PATTERNS):
         return "rag"
+    if any(re.search(p, message_lower) for p in BUG_PATTERNS):
+        return "bug_report"
     return None
 
 
