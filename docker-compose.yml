@@ -2,7 +2,7 @@
 #
 # Production split:
 #   Frontend → Vercel (frontend/Chatbot)
-#   Backend  → Render or Railway (backend/Dockerfile) — see render.yaml
+#   Backend  → Render or Railway (backend/Dockerfile)
 #   Postgres → Neon or Supabase (free tier)
 #   Redis    → Upstash (free tier)
 #
@@ -29,7 +29,8 @@ x-backend-image: &backend-image
 
 x-backend-env: &backend-env
   env_file:
-    - ./backend/app/.env
+    - path: ./backend/app/.env
+      required: false
   environment:
     POSTGRESQL_SERVER: db
     POSTGRESQL_PORT: 5432
@@ -100,6 +101,9 @@ services:
       dockerfile: Dockerfile
       args:
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    environment:
+      INTERNAL_API_URL: http://backend:8000
+      SESSION_SECRET: ${SESSION_SECRET:-}
     ports:
       - "${FRONTEND_PORT:-3000}:3000"
     depends_on:

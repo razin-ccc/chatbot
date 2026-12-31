@@ -16,6 +16,8 @@ type ChatInputProps = {
   isProcessing?: boolean;
 };
 
+const MAX_CHAT_MESSAGE_CHARS = 10_000;
+
 export function ChatInput({
   value,
   onChange,
@@ -26,7 +28,9 @@ export function ChatInput({
   isUploading = false,
   isProcessing = false,
 }: ChatInputProps) {
-  const canSend = value.trim().length > 0 && !disabled && !isProcessing;
+  const isOverLimit = value.length > MAX_CHAT_MESSAGE_CHARS;
+  const canSend =
+    value.trim().length > 0 && !isOverLimit && !disabled && !isProcessing;
   const isBusy = isUploading || isProcessing;
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -86,6 +90,7 @@ export function ChatInput({
           onKeyDown={handleKeyDown}
           minRows={1}
           maxRows={6}
+          maxLength={MAX_CHAT_MESSAGE_CHARS}
           disabled={disabled}
           placeholder={placeholder}
           className={cn(
@@ -112,7 +117,7 @@ export function ChatInput({
         </button>
       </div>
       <p className="mx-auto mt-2 max-w-3xl text-center text-xs text-muted-foreground">
-        Enter to send · Shift+Enter for new line
+        Enter to send · Shift+Enter for new line · {value.length}/{MAX_CHAT_MESSAGE_CHARS}
       </p>
     </div>
   );

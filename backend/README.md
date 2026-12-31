@@ -13,8 +13,8 @@ The runnable application lives in [`app/`](./app/).
 - **Google Gemini API key**
 - **Cohere API key**
 - **Jira Cloud** credentials (domain, email, API token, project key)
-- **Embedding model** — local BGE-small ONNX model weights placed at `backend/app/models/onnx/baai-bge-small` (must contain `model.onnx` and `tokenizer.json`)
-- **Pinecone API key** — required for vector storage indexing
+- **Embedding model** — local BGE-small ONNX model weights placed at `backend/app/models/onnx/baai-bge-small` (must contain checksum-verified `model.onnx` and `tokenizer.json`; runtime downloads are disabled by default via `ALLOW_RUNTIME_MODEL_DOWNLOAD=false`)
+- **Pinecone API key** — required for vector storage indexing (`PINECONE_AUTO_CREATE_INDEX=false` by default)
 
 ## Install dependencies
 
@@ -50,8 +50,8 @@ pip install -e .
 Create `app/.env` (loaded relative to `app/core/config.py`):
 
 ```env
-# Auth
-JWT_SECRET_KEY=change-me-to-a-long-random-secret
+# Auth (JWT_SECRET_KEY must be >= 32 characters to serve API traffic)
+JWT_SECRET_KEY=change-me-to-a-long-random-secret-32chars
 
 # Gemini
 GEMINI_API=your-gemini-api-key
@@ -69,18 +69,23 @@ POSTGRESQL_SERVER=localhost
 POSTGRESQL_PORT=5432
 POSTGRESQL_DATABASE=chatbot
 
-# CORS (JSON array for pydantic-settings)
+# CORS (JSON array for pydantic-settings; defaults to localhost:3000 & 127.0.0.1:3000 when ENVIRONMENT=local)
 CORS_ORIGINS=["http://localhost:3000"]
 
-# Jira (required for ticket approval)
+# Jira (optional at boot; required when approving tickets)
 JIRA_DOMAIN=https://your-org.atlassian.net
 JIRA_EMAIL=you@example.com
 JIRA_API_TOKEN=your-jira-api-token
 JIRA_PROJECT_KEY=PROJ
 JIRA_ISSUE_TYPE=Bug
 
-# Bug report rate limit (seconds between submissions per user)
+# Rate limits
 BUG_REPORT_RATE_LIMIT_SECONDS=300
+LOGIN_RATE_LIMIT_MAX_ATTEMPTS=5
+LOGIN_IP_RATE_LIMIT_MAX_ATTEMPTS=20
+LOGIN_RATE_LIMIT_WINDOW_SECONDS=300
+CHAT_RATE_LIMIT_MAX_REQUESTS=30
+CHAT_RATE_LIMIT_WINDOW_SECONDS=60
 
 # SMTP (optional — emails skipped when credentials empty)
 SMTP_SERVER=smtp.gmail.com
@@ -92,14 +97,22 @@ SMTP_PASSWORD=
 VECTOR_STORE_PROVIDER=pinecone
 PINECONE_API=your-pinecone-api-key
 PINECONE_INDEX_NAME=documents
+PINECONE_AUTO_CREATE_INDEX=false
+PINECONE_CLOUD=aws
+PINECONE_REGION=us-east-1
 RAG_INITIAL_TOP_K=20
 RAG_TOP_K=5
 RAG_RELEVANCE_THRESHOLD=0.4
+
+# Seed script optional initial admin user
+ADMIN_EMAIL=
+ADMIN_PASSWORD=
 
 # Optional
 DOMAIN=localhost
 ENVIRONMENT=local
 ALLOW_PUBLIC_REGISTRATION=true
+ALLOW_RUNTIME_MODEL_DOWNLOAD=false
 ```
 
 ### 2. Database migrations
@@ -121,6 +134,9 @@ Migration order:
 | `d8e9f0a1b2c3` | `documents.conversation_id` (FK, scoped RAG) |
 | `9db8d2a36591` | `pending_jira_tickets` |
 | `e2f4a6b8c0d1` | `conversation_id`, `jira_key`, `approved_by`, `approved_at` on pending tickets |
+| `f1a2b3c4d5e6` | `conversations` summary columns, `document_parent_chunks` table, `ix_users_email_lower` index |
+
+`alembic upgrade head` only requires Postgres settings (`POSTGRESQL_*` or `DATABASE_URL`) and does not require Gemini, Cohere, Pinecone, Jira, or admin credentials.
 
 ### 3. Seed roles and permissions
 
@@ -128,7 +144,7 @@ Migration order:
 python seed.py
 ```
 
-Creates the `admin` role (includes `ticket:manage`) and `users` role with scoped permissions. User seeding is commented out — register via `/auth/register`, then assign the `admin` role in the database for admin dashboard access.
+Creates the `admin` role (includes `ticket:manage`) and `users` role with scoped permissions, and optionally seeds an admin account when `ADMIN_EMAIL` and `ADMIN_PASSWORD` are set.
 
 ### 4. Start the server
 
@@ -140,37 +156,35 @@ Default URL: [http://localhost:8000](http://localhost:8000)
 
 - Interactive API docs: [http://localhost:8000/docs](http://localhost:8000/docs)
 
-The app fails fast on startup if Redis is unreachable. Gemini, Postgres, Cohere, and Jira are required when their respective code paths run. Pinecone is initialized as the vector store on startup.
+The API server validates `JWT_SECRET_KEY`, `GEMINI_API`, `COHERE_API_KEY`, `PINECONE_API`, Redis connectivity, checksum-verified ONNX model artifacts, and Pinecone index availability on startup.
 
 ### Docker
 
 ```bash
 cd backend
-docker build -f dockerfile -t chatbot-api .
+docker build -f Dockerfile -t chatbot-api .
 docker run -p 8000:8000 --env-file app/.env chatbot-api
 ```
 
-The multi-stage image uses Python 3.14-slim, installs dependencies with uv, and runs `uvicorn main:app` on port 8000.
+The multi-stage image uses Python 3.14-slim, installs dependencies with uv, verifies ONNX weights against pinned SHA-256 digests, and runs `uvicorn main:app` as a non-root `app` user on port 8000.
 
 ## Features
 
 - **LangGraph orchestrator** — Single `POST /chat` entry point; classifier routes to chat, RAG, weather, or bug_report nodes.
 - **JWT auth** — Short-lived access tokens (15 min) and refresh tokens (7 days) with rotation on `/auth/refresh`.
-- **httpOnly refresh cookies** — Refresh token stored in secure cookie; access token returned in JSON for client `localStorage`.
+- **httpOnly refresh cookies** — Refresh token stored in `HttpOnly` cookie (`SameSite=None; Secure` in staging/production for cross-site split deployments, `SameSite=Lax` locally); access token kept in browser memory only.
+- **Case-insensitive emails & rate limits** — Emails normalized on register/login; `/auth/register` runs IP rate limit first with generic conflict responses; `/auth/login` rate-limits by IP and email; `/chat` rate-limits per user.
 - **RBAC** — Roles and permissions tables; OAuth2 scopes enforced per endpoint (`ai:chat`, `ticket:manage`, etc.).
 - **Refresh session store** — Refresh tokens hashed (SHA-256) in Postgres; old session deleted on rotation.
-- **Conversation CRUD** — Per-user conversation rows with ownership checks on every access.
-- **Dual memory** — Redis for fast Gemini context + rolling summary; Postgres for durable message history.
-- **Cache hydration** — Cold Redis lists are seeded from Postgres before streaming.
+- **Conversation CRUD & pagination** — List (paginated), get, create, rename (`PATCH`), and delete (`DELETE`, cleaning up vectors and cache) with ownership checks.
+- **Dual memory** — Postgres stores durable messages plus `context_summary` and `summarized_count`; Redis caches hot history atomically via pipelines and rehydrates deterministically on cold cache.
 - **Unified context compaction** — `compact_history` enforces token budget and `MAX_REDIS_MESSAGES`; evicted turns are summarized before removal.
-- **SSE streaming** — Custom LangGraph stream events mapped to `text/event-stream` chunks.
-- **Conversation-scoped RAG** — PDF/TXT upload per conversation; vector retrieval filtered by user + conversation document IDs.
-- **Pinecone vector store** — `VectorStoreService` implemented via `PineconeVectorStoreService` (managed serverless) with per-user tenant isolation namespace.
-- **Cohere reranking** — Initial vector hits reranked before grounded generation.
+- **SSE streaming** — Custom LangGraph stream events mapped to `text/event-stream` chunks; background turn task ensures `persist_turn` completes even on client disconnect.
+- **Conversation-scoped RAG** — Strict PDF/TXT upload validation (matching extension, MIME type, and file bytes), durable Redis indexing queue with retries and startup recovery, Postgres parent chunk storage, Cohere reranking with `RAG_RELEVANCE_THRESHOLD` filtering, and XML-delimited grounded prompts.
+- **Pinecone vector store** — `VectorStoreService` implemented via `PineconeVectorStoreService` with per-user tenant isolation namespace and bounded metadata size.
 - **Weather tool** — Open-Meteo geocoding + forecast, city extraction from user message.
-- **Bug report pipeline** — Gemini extracts ticket fields; pending row in Postgres; admin approve/reject with Jira + email.
-- **Rate limiting** — Redis-backed per-user limits for bug reports (`BUG_REPORT_RATE_LIMIT_SECONDS`).
-- **Client disconnect handling** — Skips `persist_turn` when the SSE client disconnects mid-stream.
+- **Bug report pipeline** — Gemini extracts ticket fields; pending row in Postgres; admin approve/reject with idempotent Jira creation + email.
+- **Rate limiting** — Redis-backed limits for registration, login, chat, and bug reports.
 - **Structured errors** — Application exceptions return `{ success: false, error: { code, message } }`.
 
 ## Architecture
@@ -304,8 +318,8 @@ Compiled at startup: `app.state.agent_graph = graph_builder()` in `main.py`.
 
 ### Classifier (`services/graph/classifier.py`)
 
-1. **Rule-based fast path** — Regex lists `WEATHER_PATTERNS`, `BUG_PATTERNS`, and `RAG_PATTERNS` (only when `has_documents`).
-2. **LLM fallback** — `gemini.classify_json()` with `RouteDecision` schema (`route`, `reason`).
+1. **High-precision rule fast path** — Multi-word phrases in `WEATHER_PATTERNS`, `BUG_PATTERNS`, and `RAG_PATTERNS` (only when `has_documents`). Conflicting multi-category matches fall back to the LLM.
+2. **LLM fallback** — `gemini.classify_json()` with `RouteDecision` schema (`route`, `reason`), guided to prefer `rag` when uploaded documents exist and questions reference document topics/issues.
 3. **Guards** — `rag` downgraded to `chat` when no indexed documents exist.
 
 ### Nodes
@@ -313,7 +327,7 @@ Compiled at startup: `app.state.agent_graph = graph_builder()` in `main.py`.
 | Node | File | Behavior |
 |------|------|----------|
 | **chat** | `nodes/chat.py` | `apply_token_budget` → stream `gemini.chat()` → emit `token` + `done` |
-| **researcher** | `nodes/rag.py` | `retrieve_context` (embed, vector store, Cohere rerank) → `build_grounded_prompt` + `sources` |
+| **researcher** | `nodes/rag.py` | `retrieve_context` (embed, vector store, Cohere rerank, threshold filter, Postgres parent hydration) → `build_grounded_prompt` + `sources` |
 | **writer** | `nodes/rag.py` | Stream grounded prompt via Gemini → emit `sources` then `done` |
 | **weather** | `nodes/weather.py` | Extract city → `fetch_open_meteo` → stream Gemini answer grounded on API data |
 | **bug_report** | `nodes/bug_report.py` | Rate-limit check → Gemini extracts title/description → insert `pending_jira_tickets` → stream confirmation |
@@ -325,13 +339,13 @@ Nodes use `get_stream_writer()` to emit custom events consumed by `runner.py`.
 `run_graph_stream()` is the SSE generator for `POST /chat`:
 
 1. **`prepare_context()`** — Load indexed documents for the conversation; hydrate Redis history + summary.
-2. **`agent_graph.astream(initial_state, config, stream_mode="custom")`** — Pass services via `config["configurable"]` (`db`, `gemini`, `embedding_service`, `vector_store`, `reranker_service`, `memory_service`, `settings`).
+2. **Background turn task (`_execute_turn_and_persist`)** — Runs `agent_graph.astream(initial_state, config, stream_mode="custom")` and pushes SSE chunks to an `asyncio.Queue`.
 3. **Map events to SSE:**
    - `token` → incremental `ChatStreamDelta.content`
    - `sources` → buffer for final chunk
    - `done` → capture `prepared_messages` and `context_summary` for persistence
 4. **Final chunk** — `{ finishReason: "STOP", sources? }`
-5. **`persist_turn()`** — Write compacted Redis state + Postgres messages (skipped on disconnect)
+5. **`persist_turn()`** — Always runs inside the background turn task (even if the client disconnects mid-stream or refreshes), writing Postgres first and then updating Redis atomically.
 
 ## API flows
 
@@ -347,6 +361,7 @@ sequenceDiagram
   participant RD as Redis
 
   C->>R: POST /chat { message, conversationId }
+  R->>RD: consume_rate_limit_quota(chat)
   R->>PG: get_user_conversation (ownership)
   R->>Run: run_graph_stream()
   Run->>PG: list_conversation_documents (indexed)
@@ -356,11 +371,11 @@ sequenceDiagram
   loop SSE
     G-->>Run: token events
     Run-->>C: data: { success, data: { content } }
-    Note over Run: return early if client disconnected
+    Note over Run: client disconnect stops HTTP stream only; turn task finishes & persists
   end
   Run-->>C: data: { finishReason: STOP, sources? }
-  Run->>RD: persist_turn
-  Run->>PG: save_turn
+  Run->>PG: save_turn (messages + summary metadata)
+  Run->>RD: set_conversation_state (atomic pipeline)
 ```
 
 ### Bug report path (when classifier routes `bug_report`)
@@ -390,23 +405,25 @@ sequenceDiagram
 sequenceDiagram
   participant A as Admin client
   participant API as admin.py
+  participant RD as Redis
   participant PG as PostgreSQL
   participant J as Jira API
   participant E as SMTP
 
-  A->>API: GET /admin/pending-tickets
+  A->>API: GET /admin/pending-tickets?limit=50&offset=0
   API->>PG: SELECT status=pending
   API-->>A: ticket list
 
   A->>API: POST /admin/approve-ticket/{id}
-  API->>PG: SELECT FOR UPDATE
-  API->>J: create_jira_issue()
-  API->>PG: status=approved, jira_key set
+  API->>RD: acquire_lock(approve_ticket)
+  API->>PG: SELECT FOR UPDATE → commit status=processing (lock released)
+  API->>J: find_jira_issue_by_ticket_id() / create_jira_issue()
+  API->>PG: SELECT FOR UPDATE → commit status=approved, jira_key set
   API->>E: send_approval_email()
   API-->>A: AdminActionResponse + jira_key
 ```
 
-Approval uses pessimistic row locking (`with_for_update`) and a `processing` intermediate status to prevent duplicate Jira issues. Rejection sets `status=rejected` and sends `send_rejection_email()`.
+Approval uses a short-lived Redis lock plus a committed `processing` state (no DB row lock held during Jira HTTP calls) and JQL label lookup (`chatbot-ticket-{ticket_id}`) before creating a Jira issue, preventing duplicates even across crashes or retries. Rejection sets `status=rejected` and sends `send_rejection_email()`.
 
 ### RAG path (when classifier routes `rag`)
 
@@ -417,6 +434,7 @@ sequenceDiagram
   participant E as EmbeddingService
   participant V as Vector store
   participant Co as Cohere Rerank
+  participant PG as Postgres
   participant Wri as writer
   participant Gem as Gemini
 
@@ -424,7 +442,9 @@ sequenceDiagram
   Res->>E: embed_query(message)
   Res->>V: query(user_id, embedding, document_ids)
   Res->>Co: rerank(query, chunks)
-  Res->>Res: build_grounded_prompt + sources
+  Res->>Res: filter >= RAG_RELEVANCE_THRESHOLD & dedupe
+  Res->>PG: hydrate document_parent_chunks
+  Res->>Res: build_grounded_prompt (XML delimiters) + sources
   Res->>Wri: grounded_prompt, sources
   Wri->>Gem: stream chat(grounded_prompt)
   loop tokens
@@ -443,24 +463,28 @@ sequenceDiagram
 3. `fetch_open_meteo(city)` — geocode then forecast via Open-Meteo.
 4. Build a prompt with raw weather JSON; stream friendly Gemini reply.
 
-### Document upload (async indexing)
+### Document upload (queued indexing)
 
 ```mermaid
 sequenceDiagram
   participant C as Client
   participant R as documents.py
   participant PG as Postgres
-  participant BG as Background task
+  participant RD as Redis queue
+  participant W as Document worker
   participant E as EmbeddingService
   participant V as Vector store
 
   C->>R: POST /conversations/{id}/documents/upload (multipart)
-  R->>R: save_uploaded_file_to_temp
+  R->>R: save_uploaded_file_to_staging (ext + MIME + magic bytes)
   R->>PG: create_document_record (status: processing)
+  R->>RD: enqueue_document_job (doc_ingest:queue)
   R-->>C: 202 DocumentResponse
-  BG->>BG: extract PDF/TXT → chunk → embed
-  BG->>V: add_chunks
-  BG->>PG: status → indexed (or failed)
+  W->>RD: pop_document_job (BLMOVE → doc_ingest:processing)
+  W->>W: extract PDF/TXT → chunk → embed
+  W->>V: add_chunks (bounded child metadata)
+  W->>PG: save document_parent_chunks & status → indexed (or sanitized failed)
+  W->>RD: ack_document_job
 ```
 
 ## API reference
@@ -471,15 +495,15 @@ Unless noted, endpoints require `Authorization: Bearer <access_token>`.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/health/` | Returns `{ health, redis }`; 503 if Redis ping fails |
+| GET | `/health/` | Checks Redis, Postgres, Pinecone, and Gemini; returns 503 if any check fails |
 
 ### Auth (`/auth`)
 
 | Method | Path | Request body / form | Response |
 |--------|------|---------------------|----------|
 | GET | `/me` | — | `UserMeResponse` (id, email, permissions) |
-| POST | `/register` | `{ email, password }` (min 8) | `UserResponse` (201) |
-| POST | `/login` | OAuth2 form: `username`, `password` | `Token` + refresh cookie |
+| POST | `/register` | `{ email, password }` (min 8; IP rate-limited first) | `UserResponse` (201) |
+| POST | `/login` | OAuth2 form: `username`, `password` (IP & email rate-limited) | `Token` + refresh cookie |
 | POST | `/refresh` | Refresh cookie | Rotated `Token` + new cookie |
 | POST | `/logout` | Bearer + refresh cookie | `{ message }` |
 | POST | `/clear-session` | Refresh cookie (optional) | Clears cookies |
@@ -488,10 +512,12 @@ Unless noted, endpoints require `Authorization: Bearer <access_token>`.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/conversations` | List conversations (newest first) |
+| GET | `/conversations` | List conversations (`limit=50`, `offset=0`, newest first) |
 | POST | `/conversations` | Create conversation `{ title? }` |
 | GET | `/conversations/{conversation_id}` | Get one conversation (ownership check) |
-| GET | `/conversations/{conversation_id}/messages` | Message history ordered by `created_at` |
+| PATCH | `/conversations/{conversation_id}` | Rename conversation `{ title }` |
+| DELETE | `/conversations/{conversation_id}` | Delete conversation, Pinecone vectors, staged files, and Redis state |
+| GET | `/conversations/{conversation_id}/messages` | Message history (`limit=100`, `offset=0`, ordered by `created_at`) |
 
 ### Documents (conversation-scoped)
 
@@ -524,7 +550,7 @@ Unless noted, endpoints require `Authorization: Bearer <access_token>`.
 
 | Method | Path | Content-Type | Description |
 |--------|------|--------------|-------------|
-| POST | `/chat` | `text/event-stream` | LangGraph-routed streaming reply |
+| POST | `/chat` | `text/event-stream` | LangGraph-routed streaming reply (user rate-limited; max 10,000 chars) |
 
 **Request body:**
 
@@ -543,7 +569,7 @@ Requires OAuth2 scope `ticket:manage`.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/admin/pending-tickets` | List tickets with `status=pending` |
+| GET | `/admin/pending-tickets` | List tickets with `status=pending` (`limit=50`, `offset=0`) |
 | POST | `/admin/approve-ticket/{ticket_id}` | Create Jira issue, set `approved`, email user |
 | POST | `/admin/reject-ticket/{ticket_id}` | Set `rejected`, email user |
 
@@ -712,7 +738,7 @@ TTL: 86400 seconds (24 hours) on conversation keys; summary TTL refreshed on `se
 
 ```
 backend/
-├── dockerfile                # Multi-stage Python 3.14 image
+├── Dockerfile                # Multi-stage non-root Python 3.14 image
 └── app/
     ├── main.py                 # FastAPI app, lifespan, CORS, agent_graph init
     ├── alembic.ini
@@ -765,12 +791,14 @@ backend/
 
 On startup:
 
-1. Connect `RedisMemoryService` and ping Redis.
-2. Initialize `Gemini`, `EmbeddingService`, and `RerankerService`.
-3. Initialize vector store using `PineconeVectorStoreService()` and run `await initialize()` (creates serverless index if missing).
-4. Compile LangGraph: `app.state.agent_graph = graph_builder()`.
+1. Validate required runtime settings (`JWT_SECRET_KEY`, `GEMINI_API`, `COHERE_API_KEY`, `PINECONE_API`, and `CORS_ORIGINS` outside `local`).
+2. Connect `RedisMemoryService` and ping Redis.
+3. Initialize `Gemini`, `EmbeddingService` (verifying ONNX SHA-256 checksums), and `RerankerService`.
+4. Initialize vector store using `PineconeVectorStoreService()` and run `await initialize()` (verifies index exists, or creates if `PINECONE_AUTO_CREATE_INDEX=true`).
+5. Compile LangGraph: `app.state.agent_graph = graph_builder()`.
+6. Recover stale `processing` documents (`recover_stale_documents`) and start the Redis-backed `run_document_worker` task.
 
-On shutdown: close Pinecone client, Cohere client, and Redis connection.
+On shutdown: stop the document worker cleanly, wait briefly for active streaming turn tasks to finish persisting, and close Pinecone, Cohere, and Redis clients.
 
 ### `VectorStoreService` (`vector_store.py`)
 
@@ -778,11 +806,12 @@ Shared ABC consumed by `documents.py` and `rag.py`:
 
 | Method | Purpose |
 |--------|---------|
-| `add_chunks` | Upsert embedded chunks after document indexing |
+| `add_chunks` | Upsert embedded child chunks with bounded metadata |
 | `query` | Similarity search scoped by `user_id` and optional `document_ids` |
 | `delete_document` | Remove all vectors for a document |
+| `health_check` | Verify Pinecone index connectivity |
 
-**`PineconeVectorStoreService`** — Native `AsyncPinecone` client. Index auto-provisioned on first startup (`ServerlessSpec`, AWS `us-east-1`). Vectors are namespaced by `str(user_id)`; `document_id` filters scope queries to a conversation's documents. Upsert batches of 100; scores are cosine similarity (0–1). Requires `await close()` on shutdown to release the aiohttp pool.
+**`PineconeVectorStoreService`** — Native `AsyncPinecone` client. Index creation on boot is disabled by default (`PINECONE_AUTO_CREATE_INDEX=false`); when enabled, uses `PINECONE_CLOUD` and `PINECONE_REGION`. Vectors are namespaced by `str(user_id)`; `document_id` filters scope queries to a conversation's documents. Child chunk metadata is size-capped well under Pinecone's 40KB limit while full parent chunks live in Postgres `document_parent_chunks`. Requires `await close()` on shutdown to release the aiohttp pool.
 
 ### `create_jira_issue` (`jira.py`)
 
@@ -805,16 +834,17 @@ Async wrappers around synchronous SMTP (`smtplib`). Skips sending when `SMTP_USE
 1. Short-circuit on empty `document_ids`.
 2. Embed the user query; query the active vector store with `RAG_INITIAL_TOP_K`.
 3. Rerank chunk texts with Cohere `rerank-english-v3.0`.
-4. Deduplicate by parent chunk; return top `RAG_TOP_K` results.
+4. Filter results below `RAG_RELEVANCE_THRESHOLD`.
+5. Deduplicate by parent chunk up to `RAG_TOP_K` and hydrate full parent text from Postgres `document_parent_chunks`.
 
 ### `persist_turn` (`streaming.py`)
 
-After a successful stream (skip if empty model response or client disconnected):
+After a stream generates content (runs in the background turn task even if the client disconnects):
 
 1. Build `prepared_messages + [user, model]`.
 2. `compact_history` — same engine as read-path budgeting.
-3. `set_conversation_state` to Redis.
-4. `save_turn` to Postgres (full durable log).
+3. `save_turn` to Postgres (messages + `context_summary` + `summarized_count`).
+4. `set_conversation_state` to Redis via an atomic pipeline (invalidates cache if Redis write fails).
 
 Stores the **raw** user message, not grounded prompts.
 
@@ -851,29 +881,51 @@ Permissions are embedded in JWT scopes at login and enforced via `Security(get_c
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `JWT_SECRET_KEY` | Yes | — | HS256 signing secret |
-| `GEMINI_API` | Yes | — | Google Gemini API key |
-| `COHERE_API_KEY` | Yes | — | Cohere API key for reranking |
-| `REDIS_URL` | Yes | — | Redis connection URL |
-| `POSTGRESQL_*` | Yes | — | Postgres connection |
-| `JIRA_DOMAIN` | Yes | — | Jira Cloud base URL |
-| `JIRA_EMAIL` | Yes | — | Jira API user email |
-| `JIRA_API_TOKEN` | Yes | — | Jira API token |
-| `JIRA_PROJECT_KEY` | Yes | — | Target project key |
-| `JIRA_ISSUE_TYPE` | Yes | — | Issue type name (e.g. `Bug`) |
-| `BUG_REPORT_RATE_LIMIT_SECONDS` | Yes | — | Cooldown between bug reports per user |
-| `CORS_ORIGINS` | No | `[]` | Allowed browser origins (JSON list) |
+| `JWT_SECRET_KEY` | API runtime | `""` | HS256 signing secret (min 32 characters) |
+| `GEMINI_API` | API runtime | `""` | Google Gemini API key |
+| `COHERE_API_KEY` | API runtime | `""` | Cohere API key for reranking |
+| `PINECONE_API` | API runtime | `""` | Pinecone API key |
+| `REDIS_URL` | No | `redis://localhost:6379/0` | Redis connection URL |
+| `DATABASE_URL` | No | `""` | Optional full Postgres URL (overrides `POSTGRESQL_*`) |
+| `POSTGRESQL_USERNAME` | No | `postgres` | Postgres user |
+| `POSTGRESQL_PASSWORD` | No | `""` | Postgres password |
+| `POSTGRESQL_SERVER` | No | `localhost` | Postgres host |
+| `POSTGRESQL_PORT` | No | `5432` | Postgres port |
+| `POSTGRESQL_DATABASE` | No | `chatbot` | Postgres database name |
+| `CORS_ORIGINS` | Staging/Prod | `["http://localhost:3000","http://127.0.0.1:3000"]` in `local` | Allowed browser origins (JSON list; `*` disallowed) |
+| `COOKIE_SAMESITE` | No | `lax` (`local`) / `none` (staging/prod) | Refresh cookie `SameSite` policy |
+| `TRUST_PROXY_HEADERS` | No | `false` | Trust `X-Real-IP` / `X-Forwarded-For` behind reverse proxy |
+| `JIRA_DOMAIN` | Ticket approval | `""` | Jira Cloud base URL |
+| `JIRA_EMAIL` | Ticket approval | `""` | Jira API user email |
+| `JIRA_API_TOKEN` | Ticket approval | `""` | Jira API token |
+| `JIRA_PROJECT_KEY` | Ticket approval | `""` | Target project key |
+| `JIRA_ISSUE_TYPE` | No | `Bug` | Issue type name |
+| `ADMIN_EMAIL` | Seed admin | `""` | Optional admin user email for `seed.py` |
+| `ADMIN_PASSWORD` | Seed admin | `""` | Optional admin user password for `seed.py` |
+| `BUG_REPORT_RATE_LIMIT_SECONDS` | No | `300` | Cooldown between bug reports per user |
+| `LOGIN_RATE_LIMIT_MAX_ATTEMPTS` | No | `5` | Failed login attempts per email window |
+| `LOGIN_IP_RATE_LIMIT_MAX_ATTEMPTS` | No | `20` | Failed login attempts per IP window |
+| `LOGIN_RATE_LIMIT_WINDOW_SECONDS` | No | `300` | Login rate-limit window (seconds) |
+| `CHAT_RATE_LIMIT_MAX_REQUESTS` | No | `30` | Max `POST /chat` requests per user window |
+| `CHAT_RATE_LIMIT_WINDOW_SECONDS` | No | `60` | Chat rate-limit window (seconds) |
+| `MAX_CHAT_MESSAGE_CHARS` | No | `10000` | Max characters allowed in `ChatRequest.message` |
 | `SMTP_SERVER` | No | `smtp.gmail.com` | SMTP host |
 | `SMTP_PORT` | No | `587` | SMTP port |
 | `SMTP_USERNAME` | No | `""` | SMTP auth user (empty = skip email) |
 | `SMTP_PASSWORD` | No | `""` | SMTP auth password |
 | `ALLOW_PUBLIC_REGISTRATION` | No | `true` | Gate `/auth/register` |
-| `VECTOR_STORE_PROVIDER` | No | `pinecone` | Vector store provider (strictly `pinecone`) |
-| `PINECONE_API` | Yes | — | Pinecone API key |
+| `VECTOR_STORE_PROVIDER` | No | `pinecone` | Vector store provider (`pinecone`) |
 | `PINECONE_INDEX_NAME` | No | `documents` | Pinecone index name |
+| `PINECONE_AUTO_CREATE_INDEX` | No | `false` | Create missing Pinecone index at startup |
+| `PINECONE_CLOUD` | No | `aws` | Cloud provider when auto-creating index |
+| `PINECONE_REGION` | No | `us-east-1` | Region when auto-creating index |
+| `ALLOW_RUNTIME_MODEL_DOWNLOAD` | No | `false` | Allow checksum-verified HF download at boot |
+| `DOCUMENT_STAGING_DIR` | No | `app/uploads_staging` | Staging directory for queued uploads |
+| `DOCUMENT_MAX_RETRIES` | No | `3` | Max indexing retries on transient error |
+| `DOCUMENT_STALE_TIMEOUT_SECONDS` | No | `300` | Age threshold for startup recovery |
 | `RAG_INITIAL_TOP_K` | No | `20` | Vector candidates before rerank |
 | `RAG_TOP_K` | No | `5` | Final chunks after rerank + dedupe |
-| `RAG_RELEVANCE_THRESHOLD` | No | `0.4` | Minimum relevance (reserved for filtering) |
+| `RAG_RELEVANCE_THRESHOLD` | No | `0.4` | Minimum reranker score kept in context |
 | `MAX_UPLOAD_BYTES` | No | `10485760` | Max upload size (10 MB) |
 | `MAX_REDIS_MESSAGES` | No | `100` | Max messages in Redis working set |
 | `MIN_RECENT_TURNS` | No | `4` | Minimum pairs kept during compaction |
@@ -910,9 +962,9 @@ Permissions are embedded in JWT scopes at login and enforced via `Security(get_c
 - **Conversation ownership** — Every conversation, message, and document endpoint validates `user_id`.
 - **Scoped RAG** — Vector queries use conversation `document_ids` from `prepare_context()`, not client-supplied IDs on `/chat`.
 - **Pinecone namespaces** — One namespace per `user_id`; document scoping uses metadata `document_id` filters.
-- **Disconnect safety** — `run_graph_stream` checks `request.is_disconnected()` before persisting.
+- **Disconnect-resilient persistence** — `run_graph_stream` runs each turn in a background task so client disconnects or page refreshes do not drop `persist_turn`.
 - **RAG sources** — Returned on the final SSE chunk only; not stored on `messages` rows.
-- **Jira idempotency** — `approve_ticket` uses row locks and checks `jira_key` before creating duplicate issues.
+- **Jira idempotency** — `approve_ticket` commits `processing` (releasing row locks), acquires a short-lived Redis lock, checks Jira by deterministic label (`chatbot-ticket-{id}`), and records `jira_key`.
 - **Email graceful degradation** — Approval/rejection succeeds even when SMTP is unconfigured; response message notes email failure.
 
 ## Related documentation

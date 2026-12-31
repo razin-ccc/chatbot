@@ -20,15 +20,24 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # Layer 2: project — rebuilds on code changes; deps stay cached above.
 COPY app/ ./
 
-# Overwrite Git LFS pointers with the actual model binary from Hugging Face Hub
+# Ensure verified ONNX model weights and tokenizer are present (replace LFS pointers if needed)
 RUN python -c " \
-import os, urllib.request; \
-d = 'models/onnx/baai-bge-small'; \
-os.makedirs(d, exist_ok=True); \
-print('Downloading model.onnx...'); \
-urllib.request.urlretrieve('https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/main/onnx/model.onnx', os.path.join(d, 'model.onnx')); \
-print('Downloading tokenizer.json...'); \
-urllib.request.urlretrieve('https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/main/tokenizer.json', os.path.join(d, 'tokenizer.json'))"
+import hashlib, os, tempfile, urllib.request; \
+files = [ \
+    ('models/onnx/baai-bge-small/model.onnx', 'https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/main/onnx/model.onnx', 'af4928a9b98be756aab9ee173511e4ed6c30a4a16b310687cf0901352fbfb13d'), \
+    ('models/onnx/baai-bge-small/tokenizer.json', 'https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/main/tokenizer.json', 'fdc154bbab2030fc5268e7e765203efd3253e38ac176aca0ddf87c0ab78c306a'), \
+]; \
+sha = lambda p: hashlib.sha256(open(p, 'rb').read()).hexdigest(); \
+os.makedirs('models/onnx/baai-bge-small', exist_ok=True); \
+for path, url, expected in files: \
+    if not os.path.exists(path) or sha(path) != expected: \
+        print(f'Downloading verified {path}...'); \
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path)); \
+        os.close(fd); \
+        urllib.request.urlretrieve(url, tmp); \
+        actual = sha(tmp); \
+        assert actual == expected, f'Checksum mismatch for {path}: {actual} != {expected}'; \
+        os.replace(tmp, path)"
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev
@@ -39,13 +48,31 @@ WORKDIR /app
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libgomp1 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && addgroup --system app \
+    && adduser --system --ingroup app --home /app app
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
-COPY --from=builder /app /app
+COPY --from=builder --chown=app:app /app/.venv /app/.venv
+COPY --from=builder --chown=app:app /app/alembic /app/alembic
+COPY --from=builder --chown=app:app /app/alembic.ini /app/alembic.ini
+COPY --from=builder --chown=app:app /app/api /app/api
+COPY --from=builder --chown=app:app /app/auth /app/auth
+COPY --from=builder --chown=app:app /app/core /app/core
+COPY --from=builder --chown=app:app /app/models /app/models
+COPY --from=builder --chown=app:app /app/schemas /app/schemas
+COPY --from=builder --chown=app:app /app/services /app/services
+COPY --from=builder --chown=app:app /app/main.py /app/main.py
+COPY --from=builder --chown=app:app /app/seed.py /app/seed.py
+COPY --from=builder --chown=app:app /app/pyproject.toml /app/pyproject.toml
+
+RUN mkdir -p /app/logs /app/uploads_staging \
+    && chown -R app:app /app/logs /app/uploads_staging
+
+USER app
 
 EXPOSE 8000
 

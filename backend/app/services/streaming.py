@@ -36,14 +36,7 @@ async def persist_turn(
         prompt="",
     )
 
-    redis_saved = await memory_service.set_conversation_state(
-        user_id=user_id,
-        conversation_id=conversation_id,
-        messages=compacted.messages,
-        summary=compacted.summary,
-    )
-
-    postgres_saved = False
+    # Persist to Postgres (source of truth) before updating Redis cache.
     async with SessionLocal() as db:
         postgres_saved = await save_postgres_turn(
             db,
@@ -51,19 +44,29 @@ async def persist_turn(
             user_id,
             user_message,
             model_response,
+            context_summary=compacted.summary,
+            retained_count=len(compacted.messages),
         )
 
-    if redis_saved and postgres_saved:
-        logger.info(f"Saved turn for user {user_id}, conversation {conversation_id}")
-    elif redis_saved:
-        logger.warning(
-            "Turn saved to Redis but failed to persist in Postgres for conversation %s",
+    if not postgres_saved:
+        logger.error(
+            "Failed to persist turn to Postgres for conversation %s; leaving Redis unchanged",
             conversation_id,
         )
-    elif postgres_saved:
-        logger.warning(
-            "Turn saved to Postgres but failed to update Redis context for conversation %s",
-            conversation_id,
-        )
+        return
+
+    redis_saved = await memory_service.set_conversation_state(
+        user_id=user_id,
+        conversation_id=conversation_id,
+        messages=compacted.messages,
+        summary=compacted.summary,
+    )
+
+    if redis_saved:
+        logger.info("Saved turn for user %s, conversation %s", user_id, conversation_id)
     else:
-        logger.warning("Stream completed but failed to persist turn for session")
+        logger.warning(
+            "Turn saved to Postgres but Redis cache update failed for conversation %s; invalidating cache",
+            conversation_id,
+        )
+        await memory_service.invalidate_conversation_state(user_id, conversation_id)

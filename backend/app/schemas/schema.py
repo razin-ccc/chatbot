@@ -2,11 +2,22 @@ from datetime import datetime
 from typing import Optional
 from uuid import UUID
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
+
+
+def _normalize_email(value: object) -> object:
+    if isinstance(value, str):
+        return value.strip().lower()
+    return value
 
 
 class UserBase(BaseModel):
     email: EmailStr
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def normalize_email(cls, value: object) -> object:
+        return _normalize_email(value)
 
     model_config = {"from_attributes": True}
 
@@ -32,6 +43,18 @@ class UserCreate(UserBase):
 
 class ConversationCreate(BaseModel):
     title: Optional[str] = Field(default="New Conversation", max_length=100)
+
+
+class ConversationUpdate(BaseModel):
+    title: str = Field(..., min_length=1, max_length=100)
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Title cannot be empty")
+        return stripped
 
 
 class ConversationResponse(BaseModel):

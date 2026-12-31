@@ -1,3 +1,4 @@
+from typing import Literal
 from fastapi import Response
 
 from auth import handler
@@ -8,7 +9,16 @@ SESSION_COOKIE = "has_session"
 REFRESH_COOKIE_PATH = "/auth"
 
 
-def _cookie_secure() -> bool:
+def _cookie_samesite() -> Literal["lax", "strict", "none"]:
+    settings = getSettings()
+    if settings.COOKIE_SAMESITE is not None:
+        return settings.COOKIE_SAMESITE
+    return "lax" if settings.ENVIRONMENT == "local" else "none"
+
+
+def _cookie_secure(samesite: Literal["lax", "strict", "none"]) -> bool:
+    if samesite == "none":
+        return True
     return getSettings().ENVIRONMENT != "local"
 
 
@@ -17,7 +27,8 @@ def _refresh_max_age() -> int:
 
 
 def set_auth_cookies(response: Response, refresh_token: str) -> None:
-    secure = _cookie_secure()
+    samesite = _cookie_samesite()
+    secure = _cookie_secure(samesite)
     max_age = _refresh_max_age()
 
     response.set_cookie(
@@ -25,32 +36,24 @@ def set_auth_cookies(response: Response, refresh_token: str) -> None:
         value=refresh_token,
         httponly=True,
         secure=secure,
-        samesite="lax",
+        samesite=samesite,
         max_age=max_age,
         path=REFRESH_COOKIE_PATH,
-    )
-    response.set_cookie(
-        key=SESSION_COOKIE,
-        value="1",
-        httponly=True,
-        secure=secure,
-        samesite="lax",
-        max_age=max_age,
-        path="/",
     )
 
 
 def clear_auth_cookies(response: Response) -> None:
-    secure = _cookie_secure()
+    samesite = _cookie_samesite()
+    secure = _cookie_secure(samesite)
     response.delete_cookie(
         REFRESH_TOKEN_COOKIE,
         path=REFRESH_COOKIE_PATH,
         secure=secure,
-        samesite="lax",
+        samesite=samesite,
     )
     response.delete_cookie(
         SESSION_COOKIE,
         path="/",
         secure=secure,
-        samesite="lax",
+        samesite=samesite,
     )

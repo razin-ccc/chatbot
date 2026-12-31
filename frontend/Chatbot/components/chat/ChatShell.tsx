@@ -19,11 +19,14 @@ export function ChatShell() {
     conversations,
     conversationId,
     conversation,
+    deletingId: deletingConversationId,
     error: conversationError,
     isLoading: isConversationLoading,
     isReady,
     selectConversation,
     startNewChat,
+    renameThread,
+    deleteThread,
     conversationKey,
   } = useConversation();
   const {
@@ -130,8 +133,11 @@ export function ChatShell() {
         <ConversationList
           conversations={conversations}
           activeId={conversationId}
+          deletingId={deletingConversationId}
           onSelect={handleSelectConversation}
           onNewChat={handleNewChat}
+          onRename={renameThread}
+          onDelete={deleteThread}
           isLoading={isConversationLoading}
           isSwitching={isSwitching || isStartingNew}
         />

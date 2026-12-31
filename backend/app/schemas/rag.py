@@ -24,7 +24,7 @@ class DocumentResponse(BaseModel):
 
 
 class QueryRequest(BaseModel):
-    message: str = Field(..., min_length=1)
+    message: str = Field(..., min_length=1, max_length=10_000)
     conversation_id: UUID = Field(..., alias="conversationId")
     document_ids: Optional[list[UUID]] = Field(default=None, alias="documentIds")
 

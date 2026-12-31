@@ -1,4 +1,4 @@
-does# Chatbot Frontend
+# Chatbot Frontend
 
 Next.js client for the chatbot: JWT-authenticated chat with **SSE streaming**, persistent conversations, **conversation-scoped document upload**, and an **admin dashboard** for Jira bug-report triage. All chat messages go to a single backend endpoint (`POST /chat`); the LangGraph router on the server decides whether to answer with general chat, document RAG, weather, or a bug report.
 
@@ -10,7 +10,7 @@ The runnable application lives in [`Chatbot/`](./Chatbot/).
 - **npm** (or yarn / pnpm / bun)
 - **FastAPI backend** running locally (default `http://localhost:8000`)
 
-Start the backend from `week-8/chatbot/backend/app/` before using the frontend.
+Start the backend from `backend/app/` before using the frontend.
 
 ## Quick start
 
@@ -56,7 +56,7 @@ Open [http://localhost:3000](http://localhost:3000) for the public marketing lan
 
 Two layers guard authenticated routes:
 
-1. **`proxy.ts`** — Edge middleware checks the `has_session` cookie and redirects unauthenticated visitors from `/chat` and `/admin` to `/login?redirect=…`.
+1. **`proxy.ts` + `/api/auth/session`** — After login or refresh, the Next.js Route Handler verifies the bearer token against `GET /auth/me` and sets an `HttpOnly`, HMAC-SHA256-signed `chatbot_session` cookie. `proxy.ts` verifies the cookie signature, expiry, and `ticket:manage` permission for `/admin`, redirecting unauthenticated visitors to `/login?redirect=…` and unauthorized `/admin` visitors to `/chat`.
 2. **`useAuth` hook** — Client-side session verification via `GET /auth/me`, proactive token refresh, and optional `requiredPermission` checks (used on `/admin` for `ticket:manage`).
 
 Protected chat routes redirect unauthenticated users to `/login`. The admin page additionally redirects users without `ticket:manage` to `/chat`.
@@ -64,8 +64,8 @@ Protected chat routes redirect unauthenticated users to `/login`. The admin page
 ## Features
 
 - **Authentication** — Register, login, logout, and automatic access-token refresh with single-flight deduplication and httpOnly refresh cookies.
-- **Hybrid session storage** — Access token in `localStorage`; refresh token in httpOnly cookie; `has_session` flag cookie for middleware.
-- **Conversation management** — List, create, select, and resume past conversations; active conversation ID persisted in `localStorage`.
+- **In-memory + HttpOnly session storage** — Access token held in browser memory only (never `localStorage`); refresh token in backend `HttpOnly` cookie; frontend route protection via server-issued `HttpOnly` signed `chatbot_session` cookie.
+- **Conversation management** — List (paginated), create, select, rename, delete, and resume past conversations; active conversation ID persisted in `localStorage`.
 - **Unified streaming chat** — Every message uses `POST /chat`; backend LangGraph routes to chat, RAG, weather, or bug report automatically.
 - **Conversation-scoped documents** — Upload PDF/TXT to the current conversation; each thread has its own document list.
 - **Source citations** — When the backend routes to RAG, the final SSE chunk may include `sources`, rendered in `MessageBubble`.
@@ -103,11 +103,11 @@ flowchart TB
     adminApi
   end
 
-  subgraph storage [Browser Storage]
-    tokens["localStorage: access_token"]
-    refresh["httpOnly cookie: refresh"]
-    sessionFlag["has_session cookie"]
-    activeConv["active_conversation_id"]
+  subgraph storage [Browser & Cookie Storage]
+    tokens["memory: access_token"]
+    refresh["httpOnly cookie: refresh_token"]
+    sessionFlag["httpOnly signed cookie: chatbot_session"]
+    activeConv["localStorage: active_conversation_id"]
   end
 
   subgraph backend [FastAPI Backend]
@@ -206,10 +206,12 @@ All authenticated requests use `authenticatedFetch` from `lib/api/authApi.ts`, w
 
 | Method | Endpoint | Used by | Purpose |
 |--------|----------|---------|---------|
-| GET | `/conversations` | `listConversations()` | List user conversations |
+| GET | `/conversations` | `listConversations()` | List user conversations (`limit`, `offset`) |
 | POST | `/conversations` | `createConversation()` | Start new conversation |
 | GET | `/conversations/{id}` | `getConversation()` | Fetch one conversation |
-| GET | `/conversations/{id}/messages` | `getConversationMessages()` | Load chat history |
+| PATCH | `/conversations/{id}` | `renameConversation()` | Rename conversation |
+| DELETE | `/conversations/{id}` | `deleteConversation()` | Delete conversation |
+| GET | `/conversations/{id}/messages` | `getConversationMessages()` | Load chat history (`limit`, `offset`) |
 
 ### Documents (conversation-scoped)
 
@@ -285,7 +287,8 @@ HTTP errors before the stream starts are parsed with `parseApiError()` (same env
 ```
 frontend/
 └── Chatbot/
-    ├── app/                    # Next.js App Router pages and layout
+    ├── app/                    # Next.js App Router pages, API routes, and layout
+    │   ├── api/auth/session/   # Server-issued HttpOnly signed session cookie endpoint
     │   ├── layout.tsx          # Root layout (Inter font, Sonner toasts)
     │   ├── page.tsx            # Marketing landing page
     │   ├── login/page.tsx
@@ -323,13 +326,14 @@ frontend/
     │   │   ├── chatApi.ts      # SSE streaming via POST /chat
     │   │   └── adminApi.ts     # Pending tickets + approve/reject
     │   ├── auth/
-    │   │   ├── tokenStorage.ts # localStorage + has_session cookie
+    │   │   ├── session.ts      # Web Crypto HMAC session cookie signing & verification
+    │   │   ├── tokenStorage.ts # In-memory access token store + cross-tab sync
     │   │   └── conversationStorage.ts
     │   ├── stream/
     │   │   └── sseParser.ts
     │   ├── formatDate.ts
     │   └── utils.ts            # cn() Tailwind class helper
-    ├── proxy.ts                # Edge route guard (has_session cookie)
+    ├── proxy.ts                # Server route guard (signed HttpOnly chatbot_session)
     └── types/
         ├── chat.ts             # ChatMessage, ChatStreamChunk, SourceReference
         ├── conversation.ts
@@ -392,17 +396,18 @@ Renders assistant messages with `react-markdown` + `remark-gfm`, syntax highligh
 
 ### `tokenStorage`
 
-- Persists access token and JWT expiry in `localStorage`.
-- Sets/clears `has_session` cookie for `proxy.ts` middleware.
-- Broadcasts auth changes across tabs via `BroadcastChannel`.
+- Holds access token and expiry in browser memory only (never `localStorage`).
+- Broadcasts login/logout signals across tabs via `BroadcastChannel` without storing tokens.
 
 ## Environment variables
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `NEXT_PUBLIC_API_URL` | No | `http://localhost:8000` | FastAPI backend base URL |
+| `NEXT_PUBLIC_API_URL` | No | `http://localhost:8000` | FastAPI backend base URL for browser requests |
+| `INTERNAL_API_URL` | No | `NEXT_PUBLIC_API_URL` | Server-side FastAPI URL used by `/api/auth/session` (e.g., `http://backend:8000` in Docker Compose) |
+| `SESSION_SECRET` | Recommended (prod) | Per-process random fallback | 32+ char secret for HMAC-signing the `HttpOnly` `chatbot_session` cookie across serverless instances |
 
-Client-side env vars must be prefixed with `NEXT_PUBLIC_` to be available in the browser.
+Client-side env vars must be prefixed with `NEXT_PUBLIC_` to be available in the browser. Keep `SESSION_SECRET` and `INTERNAL_API_URL` server-only.
 
 ## Tech stack
 

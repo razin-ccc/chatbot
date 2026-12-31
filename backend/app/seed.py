@@ -1,16 +1,12 @@
-from faker import Faker
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from core.database import SessionLocal
-from schemas.models import User, Roles, Permission
-from auth.security import get_hash
-from uuid import uuid4
-from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 import asyncio
-from core.config import getSettings
 
-fake = Faker()
+from auth.security import get_hash
+from core.config import getSettings
+from core.database import SessionLocal
+from schemas.models import Permission, Roles, User
 
 ROLES = {
     "admin": [
@@ -107,7 +103,9 @@ async def seed_admin_user(
         raise RuntimeError("admin role missing — run seed_roles first")
 
     result = await db.execute(
-        select(User).options(selectinload(User.roles)).where(User.email == email)
+        select(User)
+        .options(selectinload(User.roles))
+        .where(func.lower(User.email) == email)
     )
     if result.scalar_one_or_none() is not None:
         print(f"Admin seed skipped: user already exists ({email})")
@@ -120,35 +118,6 @@ async def seed_admin_user(
     await db.refresh(user)
     print(f"Admin seed created: {email}")
     return user
-
-
-def seed_users(
-    db: AsyncSession,
-    roles: dict[str, Roles],
-    count: int = 10,
-) -> list[User]:
-    """Create fake users if fewer than count exist."""
-    existing = db.query(User).count()
-    if existing >= count:
-        return db.query(User).all()
-    users = []
-    role_values = list(roles.values())
-    for _ in range(count - existing):
-        user = User(
-            id=uuid4(),
-            username=fake.user_name(),
-            email=fake.email(),
-            password=get_hash("dummypass12345"),
-        )
-        db.add(user)
-        role = fake.random_element(role_values)
-
-        user.roles.append(role)
-
-        db.add(user)
-        users.append(user)
-    db.commit()
-    return users
 
 
 async def run_seed():

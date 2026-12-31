@@ -1,16 +1,26 @@
 from typing import Type, TypeVar
 from uuid import UUID
 
-from sqlalchemy import insert, select
+from sqlalchemy import func, insert, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from auth.security import get_hash
-from core.errors import ConflictError, UnknownError, BadRequest
-from schemas.models import User, Roles, user_roles_table
+from core.errors import BadRequest, ConflictError, UnknownError
+from core.logging import logger
+from schemas.models import Roles, User, user_roles_table
 from schemas.schema import UserCreate, UserResponse
 
 ModelType = TypeVar("ModelType")
+
+GENERIC_REGISTRATION_CONFLICT_MSG = (
+    "Unable to complete registration. Please check your details or sign in."
+)
+
+
+def normalize_email(email: str) -> str:
+    return email.strip().lower()
 
 
 async def get_by_id(
@@ -20,10 +30,11 @@ async def get_by_id(
 
 
 async def get_user_by_email(db: AsyncSession, email: str) -> User | None:
+    normalized = normalize_email(email)
     result = await db.execute(
         select(User)
         .options(selectinload(User.roles).selectinload(Roles.permissions))
-        .where(User.email == email)
+        .where(func.lower(User.email) == normalized)
     )
     return result.scalar_one_or_none()
 
@@ -34,12 +45,12 @@ async def get_role(db: AsyncSession, model: Type[ModelType], name) -> ModelType 
 
 
 async def create_user_service(db: AsyncSession, user: UserCreate) -> UserResponse:
-    if await get_user_by_email(db, user.email):
-        raise ConflictError("Email already exists")
+    normalized_email = normalize_email(str(user.email))
+    if await get_user_by_email(db, normalized_email):
+        raise ConflictError(GENERIC_REGISTRATION_CONFLICT_MSG)
 
     try:
-        db_user = User(email=str(user.email), password=get_hash(user.password))
-        # Add to database
+        db_user = User(email=normalized_email, password=get_hash(user.password))
         db.add(db_user)
         await db.flush()
         role_name = "users"
@@ -50,7 +61,6 @@ async def create_user_service(db: AsyncSession, user: UserCreate) -> UserRespons
                 "Role does not exist in database. Please seed the roles table."
             )
 
-        # db_user.roles.append(db_role)
         await db.execute(
             insert(user_roles_table).values(
                 user_id=db_user.id,
@@ -64,6 +74,10 @@ async def create_user_service(db: AsyncSession, user: UserCreate) -> UserRespons
     except BadRequest:
         await db.rollback()
         raise
-    except Exception as e:
+    except IntegrityError:
         await db.rollback()
-        raise UnknownError(f"Failed to create user: {e}") from e
+        raise ConflictError(GENERIC_REGISTRATION_CONFLICT_MSG)
+    except Exception:
+        await db.rollback()
+        logger.exception("Failed to create user")
+        raise UnknownError("Failed to create user")

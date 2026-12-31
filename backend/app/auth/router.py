@@ -24,17 +24,33 @@ from auth.service import (
 from core.config import getSettings
 from core.database import get_db
 from core.errors import (
+    BadRequest,
     ConflictError,
     ForbiddenError,
     TooManyRequestsError,
     UnauthorizedError,
     UnknownError,
 )
+from core.logging import logger
 from schemas.models import User
 from schemas.schema import UserCreate, UserMeResponse, UserResponse
-from services.user import create_user_service, get_user_by_email
+from services.user import create_user_service, normalize_email
 
 auth_router = APIRouter(prefix="/auth")
+
+
+def _get_client_ip(request: Request) -> str:
+    settings = getSettings()
+    if settings.TRUST_PROXY_HEADERS:
+        real_ip = request.headers.get("x-real-ip")
+        if real_ip and real_ip.strip():
+            return real_ip.strip()
+        forwarded_for = request.headers.get("x-forwarded-for")
+        if forwarded_for:
+            parts = [part.strip() for part in forwarded_for.split(",") if part.strip()]
+            if parts:
+                return parts[-1]
+    return request.client.host if request.client else "unknown"
 
 
 def _resolve_refresh_token(request: Request) -> str:
@@ -97,10 +113,7 @@ async def register_user(
     if not settings.ALLOW_PUBLIC_REGISTRATION:
         raise ForbiddenError("Registration is currently disabled")
 
-    if await get_user_by_email(db, user.email):
-        raise ConflictError("Email already exists")
-
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = _get_client_ip(request)
     rate_limit_key = f"ip:{client_ip}"
     redis_service = request.app.state.redis_service
     acquired = await redis_service.try_acquire_rate_limit(
@@ -115,6 +128,8 @@ async def register_user(
 
     try:
         return await create_user_service(db, user)
+    except (ConflictError, BadRequest):
+        raise
     except Exception:
         await redis_service.release_rate_limit(rate_limit_key, action="register")
         raise
@@ -122,14 +137,48 @@ async def register_user(
 
 @auth_router.post("/login", status_code=status.HTTP_200_OK)
 async def login(
+    request: Request,
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: AsyncSession = Depends(get_db),
 ):
-    user = await authenticate_user(form_data.username, form_data.password, db)
+    settings = getSettings()
+    redis_service = request.app.state.redis_service
+    client_ip = _get_client_ip(request)
+    normalized_email = normalize_email(form_data.username)
+
+    ip_key = f"ip:{client_ip}"
+    account_key = f"email:{normalized_email}"
+
+    ip_allowed = await redis_service.check_rate_limit_quota(
+        ip_key,
+        action="login_ip",
+        max_attempts=settings.LOGIN_IP_RATE_LIMIT_MAX_ATTEMPTS,
+    )
+    account_allowed = await redis_service.check_rate_limit_quota(
+        account_key,
+        action="login_account",
+        max_attempts=settings.LOGIN_RATE_LIMIT_MAX_ATTEMPTS,
+    )
+    if not ip_allowed or not account_allowed:
+        raise TooManyRequestsError(
+            "Too many login attempts. Please try again later."
+        )
+
+    user = await authenticate_user(normalized_email, form_data.password, db)
     if not user:
+        await redis_service.increment_rate_limit_counter(
+            ip_key,
+            action="login_ip",
+            window_seconds=settings.LOGIN_RATE_LIMIT_WINDOW_SECONDS,
+        )
+        await redis_service.increment_rate_limit_counter(
+            account_key,
+            action="login_account",
+            window_seconds=settings.LOGIN_RATE_LIMIT_WINDOW_SECONDS,
+        )
         raise UnauthorizedError("Incorrect email or password")
 
-    settings = getSettings()
+    await redis_service.release_rate_limit(account_key, action="login_account")
     await prune_user_sessions(db, user.id, settings.MAX_REFRESH_SESSIONS_PER_USER)
 
     user_scopes = list(user.permissions)
@@ -176,6 +225,7 @@ async def logout(
     except UnauthorizedError:
         pass
     except Exception as e:
-        raise UnknownError(f"Logout failed: {e}") from e
+        logger.exception("Logout failed for user %s", current_user.id)
+        raise UnknownError("Logout failed") from e
 
     return response

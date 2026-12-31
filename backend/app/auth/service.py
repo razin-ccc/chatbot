@@ -25,7 +25,7 @@ def _assert_active_user(user: User) -> None:
 
 
 async def authenticate_user(email: str, password: str, db: AsyncSession) -> User | None:
-    user = await get_user_by_email(db, email)
+    user = await get_user_by_email(db, email.strip().lower())
     if not user:
         return None
     if not verify_hash(password, user.password):

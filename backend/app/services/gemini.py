@@ -165,6 +165,11 @@ class Gemini(AIPlatform):
             if chunk.text:
                 yield chunk.text
 
+    async def health_check(self) -> bool:
+        """Verify Gemini API reachability and key validity without consuming tokens."""
+        model = await self._client.aio.models.get(model=self.MODEL)
+        return model is not None
+
     async def classify_json(
         self, system_prompt: str, user_prompt: str, schema: type[BaseModel]
     ) -> BaseModel:

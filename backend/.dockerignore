@@ -5,7 +5,10 @@ app/.venv
 app/.uv-cache
 app/.env
 app/logs/
+app/uploads_staging/
 app/chroma/
+app/tests/
+**/tests/
 app/graph.png
 app/graph2.png
 app/services/graph/graph.png
@@ -17,4 +20,6 @@ app/services/graph/graph.png
 .git
 .gitignore
 .vscode
+Dockerfile
+README.md
 *.png

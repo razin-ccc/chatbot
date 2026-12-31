@@ -8,14 +8,17 @@ import {
 } from "@/lib/auth/conversationStorage";
 import {
   createConversation,
+  deleteConversation,
   getConversation,
   listConversations,
+  renameConversation,
 } from "@/lib/api/conversationApi";
 import type { Conversation } from "@/types/conversation";
 
 export function useConversation() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [conversation, setConversation] = useState<Conversation | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
@@ -66,6 +69,59 @@ export function useConversation() {
       return null;
     }
   }, [applyConversation]);
+
+  const renameThread = useCallback(
+    async (id: string, title: string) => {
+      const trimmed = title.trim();
+      if (!trimmed) return null;
+
+      setError(null);
+      try {
+        const updated = await renameConversation(id, trimmed);
+        setConversations((prev) =>
+          prev.map((item) => (item.id === id ? updated : item))
+        );
+        setConversation((prev) => (prev?.id === id ? updated : prev));
+        return updated;
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : "Failed to rename conversation";
+        setError(message);
+        return null;
+      }
+    },
+    []
+  );
+
+  const deleteThread = useCallback(
+    async (id: string) => {
+      setDeletingId(id);
+      setError(null);
+      try {
+        await deleteConversation(id);
+        const remaining = conversations.filter((item) => item.id !== id);
+        setConversations(remaining);
+
+        if (conversation?.id === id) {
+          if (remaining.length > 0) {
+            applyConversation(remaining[0]);
+          } else {
+            clearActiveConversationId();
+            setConversation(null);
+          }
+        }
+        return true;
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : "Failed to delete conversation";
+        setError(message);
+        return false;
+      } finally {
+        setDeletingId(null);
+      }
+    },
+    [applyConversation, conversation, conversations]
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -135,11 +191,14 @@ export function useConversation() {
     conversations,
     conversationId: conversation?.id ?? null,
     conversation,
+    deletingId,
     error,
     isLoading,
     isReady: !isLoading && conversation !== null,
     selectConversation,
     startNewChat,
+    renameThread,
+    deleteThread,
     conversationKey: conversation?.id ?? "none",
   };
 }

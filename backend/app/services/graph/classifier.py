@@ -1,79 +1,51 @@
 import re
 from typing import Literal
-from pydantic import BaseModel
-from services.graph.state import AgentState, Route
+
 from langchain_core.runnables import RunnableConfig
+from pydantic import BaseModel
+
+from services.graph.state import AgentState, Route
 
 WEATHER_PATTERNS = [
-    r"\bweather\b",
-    r"\bforecast\b",
-    r"\btemperature\b",
-    r"\brain\b",
-    r"\bhumidity\b",
-    r"\bwind\b",
-    r"\bwill it rain\b",
-    r"\bhow hot\b",
-    r"\bhow cold\b",
-    r"\bclimate\b",
-    r"\bdegrees?\b",
-    r"\bcelcius\b",
-    r"\bfahrenheit\b",
-    r"\bsunny\b",
-    r"\bcloudy\b",
-    r"\bovercast\b",
-    r"\bprecipitation\b",
-    r"\bsnow\b",
-    r"\bstorm\b",
-    r"\btyphoon\b",
-    r"\buv index\b",
-    r"\bfeels like\b",
-    r"\bweather in\b",
-    r"\bforecast for\b",
-    r"\btemperature in\b",
-    r"\brain in\b",
+    r"\b(?:weather|forecast)\s+(?:in|for|at|today|tomorrow|tonight|this\s+week)\b",
+    r"\bwhat(?:'s| is)\s+the\s+(?:weather|temperature|forecast)\b",
+    r"\bwill it (?:rain|snow)\b",
+    r"\b(?:how hot|how cold|uv index|wind speed|relative humidity)\b",
+    r"\b\d+\s*(?:celsius|fahrenheit)\b",
 ]
 
 BUG_PATTERNS = [
-    r"\bbug\b",
-    r"\bbroken\b",
-    r"\berror\b",
-    r"\bnot working\b",
-    r"\bissue\b",
-    r"\bcrashes\b",
-    r"\bfailing\b"
+    r"\b(?:report|submit|file|log)\s+(?:a\s+)?(?:bug|issue|ticket)\b",
+    r"\b(?:the\s+)?(?:app|application|site|website|page|chat|upload|login|button|dashboard)\s+(?:is\s+|keeps\s+)?(?:broken|crashing|not working|failing)\b",
+    r"\bfound\s+(?:a\s+)?bug\b",
 ]
 
 RAG_PATTERNS = [
-    r"\b(document|file|pdf|upload|attached)\b",
-    r"\bbased on\b",
-    r"\baccording to\b",
-    r"\bin the (doc|document|file|upload)\b",
-    r"\bfrom (my|the) (doc|document|file)\b",
-    r"\bsummarize\b",
-    r"\bsummary\b",
-    r"\banalyze\b",
-    r"\banalysis\b",
-    r"\brefer\b",
-    r"\bcite\b",
-    r"\bquote\b",
-    r"\bwhat does (it|the doc|the document|the file)\b",
-    r"\bfind in\b",
-    r"\bsearch\b",
-    r"\bextract\b",
-    r"\bpage \d+\b",
-    r"\bread (the|my) (doc|document|file)\b",
+    r"\b(?:in|from|about|search|summarize|analyze|check|read|cite|quote)\s+(?:(?:the|my|this)\s+)?(?:(?:uploaded|attached)\s+)?(?:doc|docs|document|documents|file|files|pdf|pdfs|report|text)\b",
+    r"\b(?:summarize|summary\s+of)\s+(?:it|(?:the\s+)?(?:(?:uploaded|attached)\s+)?(?:doc|document|file|pdf))\b",
+    r"\bwhat\s+does\s+(?:the\s+)?(?:(?:uploaded|attached)\s+)?(?:doc|document|file|pdf|report)\s+say\b",
+    r"\bpage\s+\d+\b",
 ]
 
 
 def rule_based_route(message: str, has_documents: bool) -> Route | None:
     message_lower = message.lower().strip()
 
-    if any(re.search(p, message_lower) for p in WEATHER_PATTERNS):
-        return "weather"
-    if any(re.search(p, message_lower) for p in BUG_PATTERNS):
-        return "bug_report"
-    if has_documents and any(re.search(p, message_lower) for p in RAG_PATTERNS):
-        return "rag"
+    weather_match = any(re.search(p, message_lower) for p in WEATHER_PATTERNS)
+    bug_match = any(re.search(p, message_lower) for p in BUG_PATTERNS)
+    rag_match = has_documents and any(re.search(p, message_lower) for p in RAG_PATTERNS)
+
+    matched: list[Route] = []
+    if weather_match:
+        matched.append("weather")
+    if bug_match:
+        matched.append("bug_report")
+    if rag_match:
+        matched.append("rag")
+
+    # Only use fast-path when exactly one high-precision intent matches.
+    if len(matched) == 1:
+        return matched[0]
     return None
 
 
@@ -86,7 +58,7 @@ async def classifier(state: AgentState, config: RunnableConfig) -> dict:
     message = state.get("user_message", "")
     has_docs = state.get("has_documents", False)
 
-    #  Rule-based fast path
+    # Rule-based fast path
     route = rule_based_route(message, has_docs)
     if route:
         reason = f"Matched rule for {route}"
@@ -95,7 +67,7 @@ async def classifier(state: AgentState, config: RunnableConfig) -> dict:
             reason = "No indexed documents; falling back to chat."
         return {"route": route, "route_reason": reason}
 
-    #  LLM structured classification
+    # LLM structured classification
     gemini = config["configurable"]["gemini"]
     document_filenames = state.get("document_filenames", [])
     filenames_str = ", ".join(document_filenames) if document_filenames else "None"
@@ -105,9 +77,9 @@ You are an intelligent router. Classify the user's intent into one of four route
 The user currently has_uploaded_documents: {has_docs}.
 If they have uploaded documents, the filenames are: {filenames_str}.
 Rules:
-- If the user asks about the weather, route to 'weather'.
-- If the user is complaining that the app or a feature is broken,having trouble, throwing an error, or not working as expected, route to 'bug_report'.
-- If the user asks a question that requires searching the uploaded documents, route to 'rag'.
+- If the user asks about real-time weather or a weather forecast for a place, route to 'weather'.
+- If the user is reporting that THIS chatbot application itself (or its UI/upload/login/buttons) is broken or failing, route to 'bug_report'.
+- If has_uploaded_documents is True and the user asks about topics, errors, issues, numbers, chapters, or facts inside their uploaded documents, route to 'rag' (NOT 'bug_report' or 'weather').
 - If the user just wants to chat, route to 'chat'.
 - If route is 'rag' but has_uploaded_documents is False, fallback to 'chat'.
 """
@@ -119,7 +91,6 @@ Rules:
     final_route = decision.route
     final_reason = decision.reason
 
-    #  Hard guards
     if final_route == "rag" and not has_docs:
         final_route = "chat"
         final_reason = "No indexed documents; falling back to chat."

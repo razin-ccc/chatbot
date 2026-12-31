@@ -64,7 +64,13 @@ async def bug_report(state: AgentState, config: RunnableConfig) -> dict:
         ttl = await memory_service.get_rate_limit_ttl(user_id, action="bug_report")
         final_message = _rate_limit_message(ttl)
         writer({"event": "token", "content": final_message})
-        writer({"event": "done"})
+        writer(
+            {
+                "event": "done",
+                "prepared_messages": state.get("history", []),
+                "context_summary": state.get("context_summary"),
+            }
+        )
         return {"final_response": final_message}
 
     system_prompt = """
@@ -116,6 +122,12 @@ Include steps to reproduce when they were mentioned.
         )
 
     writer({"event": "token", "content": final_message})
-    writer({"event": "done"})
+    writer(
+        {
+            "event": "done",
+            "prepared_messages": state.get("history", []),
+            "context_summary": state.get("context_summary"),
+        }
+    )
 
     return {"final_response": final_message}

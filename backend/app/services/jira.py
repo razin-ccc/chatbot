@@ -1,8 +1,15 @@
+from typing import Optional
 import httpx
+
 from core.config import getSettings
 from core.logging import logger
 
 JIRA_SUMMARY_MAX_LENGTH = 255
+
+
+def build_ticket_label(ticket_id: str) -> str:
+    """Return a deterministic, JQL-safe label tying a Jira issue to a pending ticket."""
+    return f"chatbot-ticket-{ticket_id}"
 
 
 def normalize_jira_domain(domain: str) -> str:
@@ -45,10 +52,13 @@ def build_issue_description(
     *,
     user_id: str | None = None,
     conversation_id: str | None = None,
+    ticket_id: str | None = None,
 ) -> str:
     """Append reporter metadata so engineering can trace the chat session."""
     sections = [description.strip()]
     metadata_lines = []
+    if ticket_id:
+        metadata_lines.append(f"Pending ticket ID: {ticket_id}")
     if user_id:
         metadata_lines.append(f"Reporter user ID: {user_id}")
     if conversation_id:
@@ -58,19 +68,8 @@ def build_issue_description(
     return "\n\n".join(section for section in sections if section)
 
 
-async def create_jira_issue(
-    title: str,
-    description: str,
-    *,
-    user_id: str | None = None,
-    conversation_id: str | None = None,
-) -> str:
-    """
-    Creates a Jira issue in the configured project using the REST API.
-    Returns the issue key (e.g. KAN-123).
-    """
+def _require_jira_config():
     settings = getSettings()
-
     if not all(
         [
             settings.JIRA_DOMAIN,
@@ -83,25 +82,81 @@ async def create_jira_issue(
         raise ValueError(
             "Jira credentials not configured. Please configure JIRA_DOMAIN, JIRA_EMAIL, JIRA_API_TOKEN, and JIRA_PROJECT_KEY."
         )
+    return settings
 
-    # Handle domain with or without https prefix
+
+async def find_jira_issue_by_ticket_id(ticket_id: str) -> Optional[str]:
+    """Look up an existing Jira issue created for ticket_id to enforce idempotency."""
+    settings = _require_jira_config()
     domain = normalize_jira_domain(settings.JIRA_DOMAIN)
-
-    url = f"{domain}/rest/api/3/issue"
-
+    url = f"{domain}/rest/api/3/search/jql"
     auth = (settings.JIRA_EMAIL, settings.JIRA_API_TOKEN)
+    label = build_ticket_label(ticket_id)
+    jql = f'project = "{settings.JIRA_PROJECT_KEY}" AND labels = "{label}"'
+
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.get(
+                url,
+                params={"jql": jql, "fields": "key", "maxResults": 1},
+                auth=auth,
+                timeout=10.0,
+            )
+            if response.status_code in (404, 410):
+                logger.warning(
+                    "Jira JQL search endpoint returned %s; skipping pre-check",
+                    response.status_code,
+                )
+                return None
+            response.raise_for_status()
+            issues = response.json().get("issues") or []
+            if issues:
+                return issues[0].get("key")
+            return None
+        except httpx.RequestError as e:
+            logger.error("Jira search request failed: %s", e)
+            raise Exception("Failed to connect to Jira API.") from e
+        except httpx.HTTPStatusError as e:
+            logger.error("Jira search API error response: %s", e.response.text)
+            raise Exception(
+                f"Jira API returned error status: {e.response.status_code}"
+            ) from e
+
+
+async def create_jira_issue(
+    title: str,
+    description: str,
+    *,
+    user_id: str | None = None,
+    conversation_id: str | None = None,
+    ticket_id: str | None = None,
+) -> str:
+    """
+    Create a Jira issue in the configured project using the REST API.
+    Returns the issue key (e.g. KAN-123).
+    """
+    settings = _require_jira_config()
+    domain = normalize_jira_domain(settings.JIRA_DOMAIN)
+    url = f"{domain}/rest/api/3/issue"
+    auth = (settings.JIRA_EMAIL, settings.JIRA_API_TOKEN)
+
     full_description = build_issue_description(
-        description, user_id=user_id, conversation_id=conversation_id
+        description,
+        user_id=user_id,
+        conversation_id=conversation_id,
+        ticket_id=ticket_id,
     )
 
-    payload = {
-        "fields": {
-            "project": {"key": settings.JIRA_PROJECT_KEY},
-            "summary": title.strip()[:JIRA_SUMMARY_MAX_LENGTH],
-            "description": text_to_adf(full_description),
-            "issuetype": {"name": settings.JIRA_ISSUE_TYPE},
-        }
+    fields: dict = {
+        "project": {"key": settings.JIRA_PROJECT_KEY},
+        "summary": title.strip()[:JIRA_SUMMARY_MAX_LENGTH],
+        "description": text_to_adf(full_description),
+        "issuetype": {"name": settings.JIRA_ISSUE_TYPE},
     }
+    if ticket_id:
+        fields["labels"] = [build_ticket_label(ticket_id)]
+
+    payload = {"fields": fields}
 
     async with httpx.AsyncClient() as client:
         try:
@@ -113,10 +168,10 @@ async def create_jira_issue(
                 raise ValueError("Jira API response missing issue key")
             return issue_key
         except httpx.RequestError as e:
-            logger.error(f"Jira request failed: {e}")
+            logger.error("Jira request failed: %s", e)
             raise Exception("Failed to connect to Jira API.") from e
         except httpx.HTTPStatusError as e:
-            logger.error(f"Jira API error response: {e.response.text}")
+            logger.error("Jira API error response: %s", e.response.text)
             raise Exception(
                 f"Jira API returned error status: {e.response.status_code}"
             ) from e

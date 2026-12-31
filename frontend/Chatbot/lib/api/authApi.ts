@@ -68,6 +68,28 @@ const AUTH_FETCH_INIT: RequestInit = {
 
 let refreshPromise: Promise<string> | null = null;
 
+async function syncFrontendSession(accessToken: string): Promise<void> {
+  const response = await fetch("/api/auth/session", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}` },
+    credentials: "same-origin",
+  });
+  if (!response.ok) {
+    throw new Error("Failed to establish verified frontend session");
+  }
+}
+
+async function clearFrontendSession(): Promise<void> {
+  try {
+    await fetch("/api/auth/session", {
+      method: "DELETE",
+      credentials: "same-origin",
+    });
+  } catch {
+    // Best-effort cleanup when offline.
+  }
+}
+
 async function clearServerSession(): Promise<void> {
   try {
     await fetch(`${API_BASE}/auth/clear-session`, {
@@ -80,7 +102,7 @@ async function clearServerSession(): Promise<void> {
 }
 
 async function endClientSession(): Promise<void> {
-  await clearServerSession();
+  await Promise.all([clearServerSession(), clearFrontendSession()]);
   clearTokens();
 }
 
@@ -101,6 +123,7 @@ async function refreshTokens(): Promise<string> {
 
   const tokens = data as TokenResponse;
   persistAccessToken(tokens.access_token);
+  await syncFrontendSession(tokens.access_token).catch(() => undefined);
   return tokens.access_token;
 }
 
@@ -210,6 +233,7 @@ export async function logout(): Promise<void> {
     await clearServerSession();
   }
 
+  await clearFrontendSession();
   clearTokens();
   clearActiveConversationId();
 }
@@ -236,6 +260,7 @@ export async function login(
   }
 
   const tokens = data as TokenResponse;
+  await syncFrontendSession(tokens.access_token);
   clearActiveConversationId();
   persistAccessToken(tokens.access_token);
   return tokens;

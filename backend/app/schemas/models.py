@@ -1,15 +1,17 @@
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy import (
-    String,
     Boolean,
+    Column,
     DateTime,
     ForeignKey,
-    text,
-    Text,
+    Index,
     Integer,
     JSON,
-    Column,
+    String,
     Table,
+    Text,
+    UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.sql import func
@@ -54,6 +56,9 @@ user_roles_table = Table(
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (
+        Index("ix_users_email_lower", text("lower(email)"), unique=True),
+    )
 
     id: Mapped[UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
@@ -92,6 +97,10 @@ class Conversation(Base):
     )
     title: Mapped[Optional[str]] = mapped_column(
         String(100), default="New Conversation"
+    )
+    context_summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    summarized_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=text("0")
     )
     created_at: Mapped[DateTime] = mapped_column(
         DateTime(timezone=True),
@@ -208,6 +217,28 @@ class Document(Base):
         onupdate=func.now(),
     )
     conversation: Mapped["Conversation"] = relationship(back_populates="documents")
+    parent_chunks: Mapped[List["DocumentParentChunk"]] = relationship(
+        back_populates="document", cascade="all, delete-orphan"
+    )
+
+
+class DocumentParentChunk(Base):
+    __tablename__ = "document_parent_chunks"
+    __table_args__ = (
+        UniqueConstraint("document_id", "parent_id", name="uq_document_parent_chunk"),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    document_id: Mapped[UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("documents.id", ondelete="CASCADE"),
+        index=True,
+    )
+    parent_id: Mapped[str] = mapped_column(String(128))
+    content: Mapped[str] = mapped_column(Text)
+    document: Mapped["Document"] = relationship(back_populates="parent_chunks")
 
 
 class PendingJiraTicket(Base):

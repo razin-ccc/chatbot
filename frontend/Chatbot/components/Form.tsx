@@ -42,7 +42,11 @@ export default function AuthForm({ mode }: AuthFormProps) {
       if (isLogin) {
         await login(trimmedEmail, trimmedPassword);
         const redirect = searchParams.get("redirect");
-        router.push(redirect?.startsWith("/") ? redirect : "/chat");
+        const safeRedirect =
+          redirect && redirect.startsWith("/") && !redirect.startsWith("//")
+            ? redirect
+            : "/chat";
+        router.push(safeRedirect);
       } else {
         await register(trimmedEmail, trimmedPassword);
         router.push("/login?registered=success");

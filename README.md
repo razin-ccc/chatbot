@@ -43,9 +43,9 @@ Bug reports follow a human-in-the-loop workflow: the graph drafts a `pending_jir
 | **Integrations** | Jira Cloud REST API, SMTP (approval/rejection emails), Open-Meteo |
 | **Cache** | Redis (`redis.asyncio`) — conversation history, summaries, rate limits |
 | **Database** | PostgreSQL — users, sessions, conversations, messages, documents, pending tickets |
-| **Documents** | PyMuPDF extraction, langchain-text-splitters, async background indexing |
+| **Documents** | PyMuPDF extraction, langchain-text-splitters, Redis-queued background worker |
 | **Auth** | PyJWT, bcrypt, OAuth2 password flow, role/permission tables |
-| **Container** | Multi-stage Docker image (`backend/dockerfile`) with uv |
+| **Container** | Multi-stage non-root Docker image (`backend/Dockerfile`) with uv |
 
 ## System architecture
 
@@ -160,8 +160,8 @@ flowchart LR
 
 ### Classifier logic
 
-1. **Regex fast-path** — `WEATHER_PATTERNS`, `BUG_PATTERNS`, and `RAG_PATTERNS` in `classifier.py` match common phrases without calling the LLM.
-2. **Gemini structured classification** — When no rule matches, `classify_json()` returns a `RouteDecision` (`route` + `reason`).
+1. **High-precision regex fast-path** — Multi-word phrases in `WEATHER_PATTERNS`, `BUG_PATTERNS`, and `RAG_PATTERNS` (`classifier.py`) match unambiguous intents without calling the LLM; conflicting or ambiguous messages fall through to Gemini.
+2. **Gemini structured classification** — When no unambiguous rule matches, `classify_json()` returns a `RouteDecision` (`route` + `reason`) with document filenames in context.
 3. **Hard guards** — RAG is downgraded to `chat` when the conversation has no indexed documents.
 
 The frontend does not choose the route; it always calls `POST /chat`.
@@ -186,8 +186,8 @@ sequenceDiagram
 
     A->>PG: GET /admin/pending-tickets
   alt Approve
-        A->>PG: POST /admin/approve-ticket/{id}
-        A->>J: create_jira_issue()
+        A->>PG: POST /admin/approve-ticket/{id} (claim status: processing)
+        A->>J: JQL check + create_jira_issue()
         A->>PG: status → approved, jira_key set
         A->>E: send_approval_email()
     else Reject
@@ -198,7 +198,7 @@ sequenceDiagram
 
 - **Rate limiting** — Redis key `rate_limit:bug_report:{user_id}` prevents spam (`BUG_REPORT_RATE_LIMIT_SECONDS`).
 - **Permissions** — Admin endpoints require OAuth2 scope `ticket:manage` (assigned to the `admin` role in seed data).
-- **Idempotency** — Row-level locking and `jira_key` checks prevent duplicate Jira issues on re-approval.
+- **Idempotency** — Two-phase committed `processing` state, Redis execution lock, deterministic Jira issue label lookup (`chatbot-ticket-{ticket_id}`), and `jira_key` checks prevent duplicate Jira issues without holding database locks across HTTP calls.
 
 ## End-to-end chat flow
 
@@ -224,8 +224,8 @@ sequenceDiagram
         R-->>FE: SSE data chunks
         FE-->>U: Render streaming text
     end
+    R->>PG: Save messages & summary
     R->>Redis: persist_turn (history + summary)
-    R->>PG: Save messages
 ```
 
 ### Custom stream events (graph → runner → SSE)
@@ -240,30 +240,31 @@ Final SSE chunk: `{ content: "", finishReason: "STOP", sources?: [...] }`.
 
 ## Document upload and RAG pipeline
 
-Documents are scoped to a **conversation**. Upload triggers async indexing; the classifier only routes to RAG when documents reach `indexed` status.
+Documents are scoped to a **conversation**. Upload validates matching extension, MIME type, and file content, stages the file, and queues indexing in Redis; a background worker indexes chunks and startup recovery reconciles interrupted jobs. The classifier only routes to RAG when documents reach `indexed` status.
 
 ```mermaid
 flowchart LR
-    Upload[PDF upload] --> Parse[PyMuPDF extract]
+    Upload[PDF/TXT upload] --> Queue[Redis doc_ingest queue]
+    Queue --> Parse[PyMuPDF / UTF-8 extract]
     Parse --> Chunk[Parent/child token split]
     Chunk --> Embed[ONNX BGE embed]
-    Embed --> VectorUpsert[Vector store upsert]
+    Embed --> VectorUpsert[Pinecone child upsert + Postgres parent chunks]
     VectorUpsert --> Indexed[status: indexed]
     Indexed --> Classifier[classifier may route rag]
 ```
 
 Retrieval path (when routed to RAG):
 
-1. **researcher** — embed query → vector store search → Cohere rerank → dedupe parent chunks → build grounded prompt.
+1. **researcher** — embed query → vector store search → Cohere rerank → filter by `RAG_RELEVANCE_THRESHOLD` → dedupe parent chunks → hydrate parent content from Postgres → build delimiter-isolated grounded prompt.
 2. **writer** — stream Gemini with grounded prompt; emit `sources` before `done`.
 
 ## Vector store
 
 RAG indexing and retrieval go through `VectorStoreService` in `services/vector_store.py`. The backend is powered by **Pinecone** for document vector storage:
 
-* **Pinecone** (`VECTOR_STORE_PROVIDER=pinecone`): Uses the native `AsyncPinecone` SDK. It automatically creates a serverless index (384-dimensional, cosine similarity) on startup if not present. Vectors are isolated by **`namespace = user_id`** to ensure tenant isolation.
+* **Pinecone** (`VECTOR_STORE_PROVIDER=pinecone`, default): Uses the native `AsyncPinecone` SDK. Child chunk vectors are stored in Pinecone with bounded metadata while full parent chunks live in PostgreSQL (`document_parent_chunks`). The index must exist beforehand unless `PINECONE_AUTO_CREATE_INDEX=true` is set (configurable via `PINECONE_CLOUD` and `PINECONE_REGION`). Vectors are isolated by **`namespace = user_id`** to ensure tenant isolation.
 
-Operations supported: `add_chunks`, `query`, and `delete_document` (scoped by conversation document IDs).
+Operations supported: `add_chunks`, `query`, `delete_document`, and `health_check` (scoped by conversation document IDs).
 
 ```env
 VECTOR_STORE_PROVIDER=pinecone
@@ -278,10 +279,11 @@ See [backend/README.md](backend/README.md) for full configuration and lifecycle 
 ```
 chatbot/
 ├── README.md                 # This file — system overview
+├── .gitignore                # Root ignore rules (secrets, venv, logs, node_modules)
 ├── .dockerignore             # Root Docker build exclusions
 ├── backend/
 │   ├── README.md             # Backend guide
-│   ├── dockerfile            # Multi-stage Python 3.14 image
+│   ├── Dockerfile            # Multi-stage non-root Python 3.14 image
 │   └── app/                  # Python project root (uv, main.py, .env)
 │       ├── api/routes/       # HTTP endpoints (chat, documents, admin)
 │       ├── auth/             # JWT, scopes, refresh cookies, RBAC
@@ -290,7 +292,7 @@ chatbot/
 └── frontend/
     ├── README.md             # Frontend guide
     └── Chatbot/              # Next.js App Router app
-        ├── app/              # Pages (landing, login, register, chat, admin)
+        ├── app/              # Pages + /api/auth/session route handler
         ├── components/       # Chat UI, admin tables, marketing blocks
         └── lib/api/          # API clients + SSE parser
 ```
@@ -299,15 +301,15 @@ chatbot/
 
 | Service | Purpose |
 |---------|---------|
-| **PostgreSQL** | Users, conversations, messages, document metadata, refresh sessions, pending tickets |
-| **Redis** | Conversation history cache, rolling summaries, rate limits |
+| **PostgreSQL** | Users, conversations (with summaries), messages, document metadata & parent chunks, refresh sessions, pending tickets |
+| **Redis** | Conversation history cache, rolling summaries, rate limits, document indexing queue |
 | **Google Gemini API** | Chat, classification, summarization, bug extraction |
 | **Cohere API** | Reranking for RAG retrieval |
-| **Pinecone** | Managed vector store when `VECTOR_STORE_PROVIDER=pinecone` (`PINECONE_API`, index name) |
-| **Jira Cloud** | Issue creation on ticket approval (`JIRA_*` env vars) |
-| **SMTP** | Approval/rejection emails (optional but recommended) |
+| **Pinecone** | Managed vector store (`PINECONE_API`, index name) |
+| **Jira Cloud** | Issue creation on ticket approval (`JIRA_*` env vars; optional for local boot/migrations) |
+| **SMTP** | Approval/rejection emails (optional) |
 
-Required: local ONNX embedding model files placed at `backend/app/models/onnx/baai-bge-small` (must contain `model.onnx` and `tokenizer.json`).
+Required: verified local ONNX embedding model files placed at `backend/app/models/onnx/baai-bge-small` (must match pinned SHA-256 checksums for `model.onnx` and `tokenizer.json`; runtime download is disabled unless `ALLOW_RUNTIME_MODEL_DOWNLOAD=true`).
 
 ## Quick start
 
@@ -318,7 +320,7 @@ cd backend/app
 uv sync
 # Create .env — see backend/README.md
 alembic upgrade head
-python seed.py    # Seeds roles and permissions (admin role includes ticket:manage)
+python seed.py    # Seeds roles, permissions, and optional admin user
 uv run fastapi dev main.py
 ```
 
@@ -340,7 +342,7 @@ Open http://localhost:3000 (marketing landing). Sign in at `/login`, then use `/
 
 ```bash
 cd backend
-docker build -f dockerfile -t chatbot-api .
+docker build -f Dockerfile -t chatbot-api .
 docker run -p 8000:8000 --env-file app/.env chatbot-api
 ```
 
@@ -358,19 +360,21 @@ docker run -p 8000:8000 --env-file app/.env chatbot-api
 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
-| `GET` | `/health/` | — | Health check (Redis) |
+| `GET` | `/health/` | — | Dependency check (Redis, Postgres, Pinecone, Gemini) |
 | `GET` | `/auth/me` | Bearer | Current user + permissions |
-| `POST` | `/auth/register` | — | Create account |
-| `POST` | `/auth/login` | — | OAuth2 password → JWT + refresh cookie |
+| `POST` | `/auth/register` | — | Create account (IP rate-limited) |
+| `POST` | `/auth/login` | — | OAuth2 password → JWT + refresh cookie (IP & account rate-limited) |
 | `POST` | `/auth/refresh` | Cookie | Rotate refresh token |
 | `POST` | `/auth/logout` | Bearer | Invalidate server session |
-| `GET` | `/conversations` | Bearer | List conversations |
+| `GET` | `/conversations` | Bearer | List conversations (`limit`, `offset`) |
 | `POST` | `/conversations` | Bearer | Create conversation |
-| `GET` | `/conversations/{id}/messages` | Bearer | Message history |
-| `POST` | `/chat` | Bearer (`ai:chat`) | **Primary** streaming endpoint (LangGraph) |
-| `POST` | `/conversations/{id}/documents/upload` | Bearer | Upload PDF (async indexing) |
+| `PATCH` | `/conversations/{id}` | Bearer | Rename conversation |
+| `DELETE` | `/conversations/{id}` | Bearer | Delete conversation, vectors, and cache |
+| `GET` | `/conversations/{id}/messages` | Bearer | Message history (`limit`, `offset`) |
+| `POST` | `/chat` | Bearer (`ai:chat`) | **Primary** streaming endpoint (LangGraph, user rate-limited) |
+| `POST` | `/conversations/{id}/documents/upload` | Bearer | Upload PDF/TXT (202, queued indexing) |
 | `GET` | `/conversations/{id}/documents` | Bearer | List documents |
-| `GET` | `/admin/pending-tickets` | Bearer (`ticket:manage`) | List pending bug reports |
+| `GET` | `/admin/pending-tickets` | Bearer (`ticket:manage`) | List pending bug reports (`limit`, `offset`) |
 | `POST` | `/admin/approve-ticket/{id}` | Bearer (`ticket:manage`) | Approve → Jira + email |
 | `POST` | `/admin/reject-ticket/{id}` | Bearer (`ticket:manage`) | Reject → email |
 
@@ -378,11 +382,11 @@ docker run -p 8000:8000 --env-file app/.env chatbot-api
 
 - **Single chat endpoint** — Simplifies the client; routing intelligence lives in the graph, not the UI.
 - **Human-in-the-loop bug reports** — Prevents automatic Jira spam; admins validate before issue creation.
-- **Dual memory** — Redis for fast context + compaction; Postgres for durable history and re-hydration.
+- **Dual memory** — Postgres stores durable messages and conversation summaries (`context_summary`, `summarized_count`); Redis caches hot context with deterministic rehydration.
 - **Conversation-scoped RAG** — Vector queries filter by user and conversation document IDs only.
 - **Namespace-isolated Vector Store** — Powered by Pinecone. RAG and document code query/delete items matching the conversation's active document IDs, isolated under the user's namespace (`user_id`) to ensure absolute tenant data segregation.
-- **Hybrid auth** — Short-lived access token in `localStorage`; refresh token in httpOnly cookie (`credentials: include`).
-- **Disconnect safety** — SSE generators skip `persist_turn` when the client disconnects mid-stream.
+- **Hybrid auth** — Short-lived access token kept in browser memory only (not `localStorage`); refresh token in `HttpOnly` cookie (`SameSite=None; Secure` in staging/production, `SameSite=Lax` locally); frontend `/chat` and `/admin` routes gated by a server-issued, HMAC-signed `HttpOnly` session cookie.
+- **Disconnect-resilient persistence** — Chat turns complete and persist (`persist_turn`) in a background task even if the client disconnects mid-stream or on refresh.
 - **Source citations** — Returned on the final SSE chunk for RAG responses; not yet persisted on `messages` rows (citations disappear on page reload).
 
 ## Further reading

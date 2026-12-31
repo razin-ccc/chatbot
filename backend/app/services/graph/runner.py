@@ -1,13 +1,16 @@
+import asyncio
 import json
+
 from fastapi import Request
+
 from core.config import getSettings
 from core.database import SessionLocal
 from core.logging import logger
-from schemas.chat import ChatStreamResponse, ChatStreamDelta, ChatRequest
+from schemas.chat import ChatRequest, ChatStreamDelta, ChatStreamResponse
 from schemas.models import User
 from services.documents import list_conversation_documents
-from services.streaming import persist_turn
 from services.graph.state import AgentState
+from services.streaming import persist_turn
 
 
 async def prepare_context(
@@ -42,12 +45,80 @@ async def prepare_context(
         "document_filenames": document_filenames,
         "history": history,
         "context_summary": summary,
-        "route": "chat",  # Placeholder
+        "route": "chat",
         "route_reason": "",
         "grounded_prompt": None,
         "sources": None,
         "final_response": None,
     }
+
+
+async def _execute_turn_and_persist(
+    *,
+    app_state,
+    initial_state: AgentState,
+    config: dict,
+    chat_request: ChatRequest,
+    current_user: User,
+    queue: asyncio.Queue[str | None],
+) -> None:
+    memory_service = app_state.redis_service
+    gemini_service = app_state.gemini_service
+    full_model_response = ""
+    buffered_sources = None
+    prepared_messages = list(initial_state["history"])
+    final_context_summary = initial_state["context_summary"]
+
+    try:
+        async for event in app_state.agent_graph.astream(
+            initial_state, config, stream_mode="custom"
+        ):
+            event_name = event.get("event")
+
+            if event_name == "token":
+                chunk = event.get("content", "")
+                full_model_response += chunk
+                delta = ChatStreamDelta(content=chunk)
+                response = ChatStreamResponse(success=True, data=delta)
+                await queue.put(f"data: {response.model_dump_json(by_alias=True)}\n\n")
+
+            elif event_name == "sources":
+                buffered_sources = event.get("sources")
+
+            elif event_name == "done":
+                if "prepared_messages" in event:
+                    prepared_messages = event["prepared_messages"]
+                if "context_summary" in event:
+                    final_context_summary = event["context_summary"]
+
+        final_delta = ChatStreamDelta(
+            content="", finishReason="STOP", sources=buffered_sources
+        )
+        final_response = ChatStreamResponse(success=True, data=final_delta)
+        await queue.put(f"data: {final_response.model_dump_json(by_alias=True)}\n\n")
+
+        await persist_turn(
+            memory_service=memory_service,
+            gemini=gemini_service,
+            user_id=current_user.id,
+            conversation_id=chat_request.conversation_id,
+            user_message=chat_request.message,
+            model_response=full_model_response,
+            prepared_messages=prepared_messages,
+            context_summary=final_context_summary,
+        )
+    except Exception:
+        logger.exception("Stream Generation Failed for %s", chat_request.conversation_id)
+        error_data = {
+            "success": False,
+            "error": {
+                "code": "STREAM_GENERATION_FAILED",
+                "message": "Failed to generate a response. Please try again.",
+            },
+        }
+        await queue.put(f"data: {json.dumps(error_data)}\n\n")
+    finally:
+        await queue.put(None)
 
 
 async def run_graph_stream(
@@ -78,66 +149,39 @@ async def run_graph_stream(
         }
     }
 
-    full_model_response = ""
-    buffered_sources = None
-    prepared_messages = []
-    final_context_summary = initial_state["context_summary"]
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+    turn_task = asyncio.create_task(
+        _execute_turn_and_persist(
+            app_state=app_state,
+            initial_state=initial_state,
+            config=config,
+            chat_request=chat_request,
+            current_user=current_user,
+            queue=queue,
+        )
+    )
+
+    active_tasks: set[asyncio.Task] | None = getattr(app_state, "active_turn_tasks", None)
+    if active_tasks is not None:
+        active_tasks.add(turn_task)
+        turn_task.add_done_callback(active_tasks.discard)
 
     try:
-        async for event in app_state.agent_graph.astream(
-            initial_state, config, stream_mode="custom"
-        ):
+        while True:
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=0.5)
+            except asyncio.TimeoutError:
+                if await request.is_disconnected():
+                    return
+                continue
+
+            if item is None:
+                break
+
             if await request.is_disconnected():
                 return
 
-            event_name = event.get("event")
-
-            if event_name == "token":
-                chunk = event.get("content", "")
-                full_model_response += chunk
-                delta = ChatStreamDelta(content=chunk)
-                response = ChatStreamResponse(success=True, data=delta)
-                yield f"data: {response.model_dump_json(by_alias=True)}\n\n"
-
-            elif event_name == "sources":
-                buffered_sources = event.get("sources")
-
-            elif event_name == "done":
-                prepared_messages = event.get("prepared_messages", [])
-                final_context_summary = event.get(
-                    "context_summary", final_context_summary
-                )
-
-        if await request.is_disconnected():
-            return
-
-        final_delta = ChatStreamDelta(
-            content="", finishReason="STOP", sources=buffered_sources
-        )
-        final_response = ChatStreamResponse(success=True, data=final_delta)
-        yield f"data: {final_response.model_dump_json(by_alias=True)}\n\n"
-
-        if await request.is_disconnected():
-            return
-
-        await persist_turn(
-            memory_service=memory_service,
-            gemini=gemini_service,
-            user_id=current_user.id,
-            conversation_id=chat_request.conversation_id,
-            user_message=chat_request.message,
-            model_response=full_model_response,
-            prepared_messages=prepared_messages,
-            context_summary=final_context_summary,
-        )
-
-    except Exception:
-        logger.exception(f"Stream Generation Failed for {chat_request.conversation_id}")
-        error_data = {
-            "success": False,
-            "error": {
-                "code": "STREAM_GENERATION_FAILED",
-                "message": "Failed to generate a response. Please try again.",
-            },
-        }
-        yield f"data: {json.dumps(error_data)}\n\n"
+            yield item
+    except asyncio.CancelledError:
+        # HTTP connection closed by client; leave turn_task running so persistence completes.
+        return

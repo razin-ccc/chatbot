@@ -5,8 +5,19 @@ from dataclasses import dataclass
 from typing import Optional
 from uuid import UUID
 
-from core.config import getSettings
 from pinecone import AsyncPinecone, ServerlessSpec
+
+from core.config import getSettings
+
+_MAX_METADATA_CONTENT_BYTES = 32_000
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Truncate text so its UTF-8 encoding stays within max_bytes."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
 @dataclass
@@ -20,7 +31,7 @@ class VectorChunk:
     content: str
     embedding: list[float]
     parent_id: str
-    parent_content: str
+    parent_content: str = ""
 
 
 @dataclass
@@ -32,10 +43,7 @@ class VectorSearchResult:
     content: str
     score: float
     parent_id: str
-    parent_content: str
-
-
-from fastapi.concurrency import run_in_threadpool
+    parent_content: str = ""
 
 
 class VectorStoreService(ABC):
@@ -61,16 +69,20 @@ class VectorStoreService(ABC):
         """Deletes all chunks associated with a specific document."""
         pass
 
+    @abstractmethod
+    async def health_check(self) -> bool:
+        """Verifies connectivity and index availability."""
+        pass
+
 
 class PineconeVectorStoreService(VectorStoreService):
     """
     VectorStoreService backed by Pinecone using the native async SDK.
 
     Lifecycle:
-
-        1. init(self)      → creates the AsyncPinecone client
-        2. initialize()    → must be awaited once to get the async index handle
-        3. close()         → must be awaited on shutdown to release the aiohttp pool
+        1. __init__(self)  -> creates the AsyncPinecone client
+        2. initialize()    -> validates index (or creates if PINECONE_AUTO_CREATE_INDEX=true)
+        3. close()         -> releases the aiohttp pool
     """
 
     def __init__(self) -> None:
@@ -80,19 +92,21 @@ class PineconeVectorStoreService(VectorStoreService):
         self._index = None
 
     async def initialize(self) -> None:
-        """
-        Creates the index if it doesn't exist yet, then gets the
-        async index handle for data operations (upsert/query/delete).
-
-        create_index( ) returns an IndexModel (metadata), NOT a data-plane
-        handle, so we always need a separate self._client.index() call.
-        """
+        settings = getSettings()
         if not await self._client.has_index(self._index_name):
+            if not settings.PINECONE_AUTO_CREATE_INDEX:
+                raise RuntimeError(
+                    f"Pinecone index '{self._index_name}' does not exist. "
+                    "Provision the index beforehand or set PINECONE_AUTO_CREATE_INDEX=true."
+                )
             await self._client.create_index(
                 name=self._index_name,
                 dimension=384,
                 metric="cosine",
-                spec=ServerlessSpec(cloud="aws", region="us-east-1"),
+                spec=ServerlessSpec(
+                    cloud=settings.PINECONE_CLOUD,
+                    region=settings.PINECONE_REGION,
+                ),
             )
         self._index = await self._client.index(name=self._index_name)
 
@@ -100,11 +114,16 @@ class PineconeVectorStoreService(VectorStoreService):
         """Release the underlying aiohttp connection pool."""
         await self._client.close()
 
+    async def health_check(self) -> bool:
+        if self._index is None:
+            return False
+        return bool(await self._client.has_index(self._index_name))
+
     async def add_chunks(self, chunks: list[VectorChunk]) -> None:
         if not chunks:
             return
 
-        batch_size = 100  # Pinecone recommended batch size
+        batch_size = 100
         for i in range(0, len(chunks), batch_size):
             batch = chunks[i : i + batch_size]
             vectors = [
@@ -114,17 +133,17 @@ class PineconeVectorStoreService(VectorStoreService):
                     "metadata": {
                         "user_id": str(chunk.user_id),
                         "document_id": str(chunk.document_id),
-                        "source": chunk.filename,
+                        "source": _truncate_utf8_bytes(chunk.filename, 512),
                         "page": chunk.page or 0,
                         "chunk_index": chunk.chunk_index,
-                        "content": chunk.content,
+                        "content": _truncate_utf8_bytes(
+                            chunk.content, _MAX_METADATA_CONTENT_BYTES
+                        ),
                         "parent_id": chunk.parent_id,
-                        "parent_content": chunk.parent_content,
                     },
                 }
                 for chunk in batch
             ]
-            # Native async — runs on the event loop, no threadpool needed
             await self._index.upsert(
                 vectors=vectors,
                 namespace=str(batch[0].user_id),
@@ -141,7 +160,6 @@ class PineconeVectorStoreService(VectorStoreService):
         if not query_embedding:
             return []
 
-        # Build optional metadata filter for document scoping
         filter_dict: Optional[dict] = None
         if document_ids:
             doc_ids_str = [str(did) for did in document_ids]
@@ -161,18 +179,17 @@ class PineconeVectorStoreService(VectorStoreService):
         matches: list[VectorSearchResult] = []
         for match in results.get("matches", []):
             metadata = match["metadata"]
+            content = str(metadata["content"])
             matches.append(
                 VectorSearchResult(
                     document_id=UUID(str(metadata["document_id"])),
                     filename=str(metadata["source"]),
                     page=int(metadata["page"]) if metadata.get("page") else None,
                     chunk_index=int(metadata["chunk_index"]),
-                    content=str(metadata["content"]),
-                    score=float(match["score"]),  # cosine similarity 0–1
+                    content=content,
+                    score=float(match["score"]),
                     parent_id=str(metadata.get("parent_id", "")),
-                    parent_content=str(
-                        metadata.get("parent_content", metadata["content"])
-                    ),
+                    parent_content=str(metadata.get("parent_content", "")),
                 )
             )
         return matches

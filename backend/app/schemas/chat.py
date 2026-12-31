@@ -2,23 +2,38 @@ from datetime import datetime, timezone
 from typing import Literal, Optional
 from uuid import UUID
 
-from schemas.rag import SourceReference
+from pydantic import BaseModel, Field, field_validator
 
-from pydantic import BaseModel, Field
+from core.config import getSettings
+from schemas.rag import SourceReference
 
 
 class ChatRequest(BaseModel):
     """Payload received from the client."""
 
     message: str = Field(
-        ..., description="The raw input message from the user.", min_length=1
+        ...,
+        description="The raw input message from the user.",
+        min_length=1,
+        max_length=10_000,
     )
-    role: str = "user"
+    role: Literal["user"] = "user"
     conversation_id: UUID = Field(
         ...,
         alias="conversationId",
         description="Database conversation thread identifier.",
     )
+
+    @field_validator("message")
+    @classmethod
+    def validate_message_length_and_content(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Message cannot be empty or whitespace only.")
+        max_chars = getSettings().MAX_CHAT_MESSAGE_CHARS
+        if len(value) > max_chars:
+            raise ValueError(f"Message cannot exceed {max_chars} characters.")
+        return value
 
     model_config = {
         "populate_by_name": True,

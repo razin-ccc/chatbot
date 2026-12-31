@@ -1,13 +1,23 @@
-from core.config import getSettings
 from datetime import datetime, timedelta, timezone
-import jwt
 import secrets
 
-settings = getSettings()
-SECRET_KEY = settings.JWT_SECRET_KEY
+import jwt
+
+from core.config import getSettings
+
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = timedelta(minutes=15)
 REFRESH_TOKEN_EXPIRE_DAYS = timedelta(days=7)
+MIN_JWT_SECRET_LENGTH = 32
+
+
+def _get_secret_key() -> str:
+    secret = getSettings().JWT_SECRET_KEY.strip()
+    if len(secret) < MIN_JWT_SECRET_LENGTH:
+        raise RuntimeError(
+            f"JWT_SECRET_KEY must be configured with at least {MIN_JWT_SECRET_LENGTH} characters."
+        )
+    return secret
 
 
 def create_access_token(email: str, scopes: list[str] | None = None):
@@ -21,7 +31,7 @@ def create_access_token(email: str, scopes: list[str] | None = None):
         "scopes": scopes or [],
         "jti": secrets.token_hex(16),
     }
-    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+    return jwt.encode(payload, _get_secret_key(), algorithm=ALGORITHM)
 
 
 def create_refresh_token(email: str, scopes: list[str] | None = None):
@@ -35,9 +45,9 @@ def create_refresh_token(email: str, scopes: list[str] | None = None):
         "scopes": scopes or [],
         "jti": secrets.token_hex(16),
     }
-    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+    return jwt.encode(payload, _get_secret_key(), algorithm=ALGORITHM)
 
 
 def decode(token: str) -> dict:
     """Decode and verify a JWT. Raises Error if invalid or expired."""
-    return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+    return jwt.decode(token, _get_secret_key(), algorithms=[ALGORITHM])

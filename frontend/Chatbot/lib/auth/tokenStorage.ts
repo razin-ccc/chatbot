@@ -1,14 +1,16 @@
-const ACCESS_TOKEN_KEY = "access_token";
-const ACCESS_EXPIRY_KEY = "access_token_expiry";
 const AUTH_CHANNEL_NAME = "auth";
-export const SESSION_COOKIE = "has_session";
-
 const REFRESH_BUFFER_MS = 60_000;
-const SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
+
+let accessTokenMemory: string | null = null;
+let accessTokenExpiryMemory = 0;
 
 function parseJwtExpiry(token: string): number | null {
   try {
-    const payload = JSON.parse(atob(token.split(".")[1]));
+    const parts = token.split(".");
+    if (parts.length < 2) return null;
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+    const payload = JSON.parse(atob(padded));
     return typeof payload.exp === "number" ? payload.exp * 1000 : null;
   } catch {
     return null;
@@ -17,12 +19,12 @@ function parseJwtExpiry(token: string): number | null {
 
 export function getStoredAccessToken(): string | null {
   if (typeof window === "undefined") return null;
-  return localStorage.getItem(ACCESS_TOKEN_KEY);
+  return accessTokenMemory;
 }
 
 export function getAccessTokenExpiry(): number {
   if (typeof window === "undefined") return 0;
-  return Number(localStorage.getItem(ACCESS_EXPIRY_KEY) ?? 0);
+  return accessTokenExpiryMemory;
 }
 
 export function isAccessTokenExpiringSoon(): boolean {
@@ -31,51 +33,30 @@ export function isAccessTokenExpiringSoon(): boolean {
   return Date.now() >= expiry - REFRESH_BUFFER_MS;
 }
 
-export function notifyAuthChange(): void {
+export function notifyAuthChange(eventType: "login" | "logout" = "login"): void {
   if (typeof window === "undefined") return;
 
-  window.dispatchEvent(new Event("auth-changed"));
+  window.dispatchEvent(new CustomEvent("auth-changed", { detail: { type: eventType } }));
 
   try {
     const channel = new BroadcastChannel(AUTH_CHANNEL_NAME);
-    channel.postMessage({ type: "auth-changed" });
+    channel.postMessage({ type: eventType });
     channel.close();
   } catch {
     // BroadcastChannel is not available in every environment.
   }
 }
 
-export function setFrontendSessionCookie(): void {
-  if (typeof document === "undefined") return;
-
-  const secure = window.location.protocol === "https:" ? "; secure" : "";
-  document.cookie = `${SESSION_COOKIE}=1; path=/; max-age=${SESSION_MAX_AGE_SECONDS}; samesite=lax${secure}`;
-}
-
-export function clearFrontendSessionCookie(): void {
-  if (typeof document === "undefined") return;
-
-  const secure = window.location.protocol === "https:" ? "; secure" : "";
-  document.cookie = `${SESSION_COOKIE}=; path=/; max-age=0; samesite=lax${secure}`;
-}
-
 export function persistAccessToken(accessToken: string): void {
-  localStorage.setItem(ACCESS_TOKEN_KEY, accessToken);
-
-  const expiry = parseJwtExpiry(accessToken);
-  if (expiry) {
-    localStorage.setItem(ACCESS_EXPIRY_KEY, String(expiry));
-  }
-
-  setFrontendSessionCookie();
-  notifyAuthChange();
+  accessTokenMemory = accessToken;
+  accessTokenExpiryMemory = parseJwtExpiry(accessToken) ?? 0;
+  notifyAuthChange("login");
 }
 
 export function clearTokens(): void {
-  localStorage.removeItem(ACCESS_TOKEN_KEY);
-  localStorage.removeItem(ACCESS_EXPIRY_KEY);
-  clearFrontendSessionCookie();
-  notifyAuthChange();
+  accessTokenMemory = null;
+  accessTokenExpiryMemory = 0;
+  notifyAuthChange("logout");
 }
 
 export function hasStoredSession(): boolean {
@@ -94,7 +75,13 @@ export function subscribeAuthChanges(listener: () => void): () => void {
   let channel: BroadcastChannel | null = null;
   try {
     channel = new BroadcastChannel(AUTH_CHANNEL_NAME);
-    channel.onmessage = () => listener();
+    channel.onmessage = (event) => {
+      if (event.data?.type === "logout") {
+        accessTokenMemory = null;
+        accessTokenExpiryMemory = 0;
+      }
+      listener();
+    };
   } catch {
     channel = null;
   }

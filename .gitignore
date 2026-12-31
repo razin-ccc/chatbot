@@ -1,0 +1,55 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.uv-cache/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+backend/app/.env
+frontend/Chatbot/.env
+frontend/Chatbot/.env.*
+!frontend/Chatbot/.env.example
+
+# Logs & Local Runtime Data
+logs/
+*.log
+backend/app/logs/
+backend/app/uploads_staging/
+backend/app/chroma/
+
+# Node / Next.js
+node_modules/
+frontend/Chatbot/node_modules/
+.next/
+frontend/Chatbot/.next/
+frontend/Chatbot/out/
+frontend/Chatbot/build/
+frontend/Chatbot/tsconfig.tsbuildinfo
+frontend/Chatbot/next-env.d.ts
+.vercel/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# OS / Editor
+.DS_Store
+*.swp
+*.swo
+.idea/
